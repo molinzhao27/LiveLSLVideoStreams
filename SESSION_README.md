@@ -1,0 +1,381 @@
+# Unified acquisition
+
+Double-click **`Start Recording.bat`** to open PowerShell and launch recording
+with the live view and saved Neon gaze overlay. It runs from this folder and keeps
+PowerShell open so you can see saved-file locations or errors. Use **Stop** in the
+live view and wait for calibration/exports to finish before closing PowerShell.
+Sessions with **SYNC FLASH** automatically attempt the calibrated video/XDF exports.
+
+Run from this folder with Python 3.11 or newer:
+
+```powershell
+python -m pip install -r requirements-session.txt
+python scripts/record_session.py --view
+```
+
+This is the single entry point for acquisition, LSL publication, recording and
+preview. Keep `gopro_control.py`, `gopro_lsl.py`, `xdf_writer.py`,
+`combine_videos.py`, `calibrate_sync.py`, `sync_xdf.py`, `video_sync.py`, and
+`lsl_video_panel.py` beside it.
+The original scripts still work independently. Do not run their GoPro capture
+or control functions concurrently with this program.
+
+The window shows **four GoPros, Neon scene video with a red gaze circle, Neon gaze
+coordinates, and a selectable LSL trace panel**. Click **Next LSL** to switch
+between EEG, accelerometer, analog, and other numeric streams. Each stream keeps
+its own buffer, including outlets with the same name or source ID. Event buttons
+publish LSL markers and forward them to Neon while
+connected. Close the window, click Stop, or press Ctrl+C to finalize recordings.
+Omit `--view` to record without a window. Neon and LSL recording begin on startup.
+After you stop, the script automatically creates **`combined.mp4`**, one split-screen
+video containing every camera that recorded frames, including Neon. Keep
+`combine_videos.py` alongside `record_session.py` for this export.
+An additional **LSL data** tile plays recorded EEG, accelerometer, and gaze traces
+on the same timeline. With two GoPros and Neon this fills the fourth tile; with
+four GoPros and Neon it fills the sixth tile. This is part of the saved MP4, so
+ordinary video playback/pausing/seeking keeps the charts with the camera images.
+
+The panel shows the first eight EEG channels, accelerometer X/Y/Z, and gaze X/Y,
+with four seconds of scrolling history. Traces are centered and scaled separately
+per channel for visibility; each scale appears at the right. The panel uses a
+plain white background, black traces, and simple section/channel labels.
+Missing streams and stale/invalid samples are labeled; gaps are not connected.
+No waveform filtering, data resampling, or XDF modification is performed.
+
+EEG and accelerometer use recorded LSL clock corrections without an additional
+device-delay adjustment. This recorder saves offset collection times on the PC
+clock; the panel converts those to sender time before interpolating offsets.
+Small overlapping chunk timestamps are drawn in timestamp order, preserving the
+original sample index in the export CSV. For local Neon gaze with source-phone
+timestamps, the display maps the phone clock through the calibrated scene's flash
+anchors. Otherwise it prefers native LSL gaze and its recorded clock corrections.
+These are display mappings; the original and synchronized XDFs remain unchanged.
+
+`combined.frames.csv` includes source stream ID, original sample index, and mapped
+sample timestamp for EEG, accelerometer, and gaze at each output frame.
+`raw/session.json` records selected streams, units, timing method, and missing data.
+The panel never takes samples from later than the current video time. To change
+the history length or produce a camera-only copy:
+
+```powershell
+python scripts/combine_videos.py recordings/SESSION_FOLDER --lsl-window 8
+python scripts/combine_videos.py recordings/SESSION_FOLDER --no-lsl-panel
+```
+
+GoPro recording automatically starts together once **every detected camera** has
+delivered a decodable frame. Four slots with only two detected cameras waits for
+those two. If a detected camera never delivers frames, automatic start waits;
+use START ALL to intentionally begin with available feeds or correct the camera.
+
+## GoPro group controls and synchronization
+
+**GoPros: START ALL** and **GoPros: STOP ALL** control local recording for all
+connected GoPros together, while their live previews/frame-clock LSL streams
+continue. Neon and the other LSL recordings continue until the session Stop
+button/window close/Ctrl+C. These are PC webcam recording controls, not SD-card
+shutter commands. Use `--manual-gopro-recording --view` to wait for the Start
+button instead of automatic start. Each new start creates a separate clip set;
+duplicate Start/Stop clicks have no effect.
+
+Every clip set has a timestamped title, for example
+`gopro_2026-09-21_14-30-00_123456`. All cameras share this title and the same
+`start_lsl`/`stop_lsl` boundaries in `raw/session.json`. LSL events
+`GOPRO_RECORDING_START <title>` and `GOPRO_RECORDING_STOP <title>` carry those
+boundary timestamps. The same labels are also sent to the connected Neon device;
+Neon's event timestamp is its receipt time, so use the XDF event for the exact
+PC boundary. Neon only stores events in an active Companion recording.
+
+```powershell
+# Shared automatic start, live gaze overlay, annotated Neon video, aligned GoPro copies
+python scripts/record_session.py --view --record-gaze-overlay --sync-gopro-videos
+
+# Wait for the group Start button
+python scripts/record_session.py --view --manual-gopro-recording --sync-gopro-videos
+```
+
+Raw GoPro MP4s can still have different playback lengths: the encoder writes one
+frame per received frame at `--gopro-fps`, while each camera can have different
+delays/drops. Common capture boundaries do not guarantee equal frame counts.
+`--sync-gopro-videos` additionally creates `*_aligned.mp4` copies when the **whole
+session exits**, using frame arrival timestamps and the shared clip interval.
+All available camera copies in one clip set have identical frame count/playback
+duration, rounded up to a whole frame. Missing intervals hold the most recent
+frame; time before the first received frame is black. Their CSVs explicitly list
+the source frame index (`-1` for black) and whether a frame was held. A camera with
+zero saved frames cannot produce an aligned copy. Originals are retained.
+
+Alignment/export takes additional encoding time after acquisition stops; wait for
+`Saved session`. This is automatic **PC-timeline alignment**, not synchronization
+of sensor exposure clocks. USB/network/decode latency still contributes error;
+a visible synchronization event in all cameras is needed to measure that error.
+
+## One combined video, including Neon
+
+Every completed session automatically exports `combined.mp4` at 1920x1080/30 fps.
+It includes only cameras with recorded frames: two GoPros plus Neon use three
+tiles; four GoPros plus Neon use five tiles. The grid expands automatically and
+letterboxes each image to preserve its aspect ratio. Annotated Neon replaces the
+raw Neon tile when `--record-gaze-overlay` was used. Repeated GoPro clips share one
+tile per camera across the full session. Periods before/after a recording or
+between clips show `no recording`; gaps within a clip hold the last frame and
+display its age when it exceeds a second. Original camera files are retained.
+
+Neon is aligned on the same timeline as GoPro, using its saved LSL timestamps.
+The CSV accompanying the mosaic maps each output frame/tile to its original file
+and frame index. No audio is added. Use `--no-combined-video` to skip this export.
+To combine an already completed session (existing outputs are never overwritten):
+
+```powershell
+python scripts/combine_videos.py recordings/SESSION_FOLDER
+# Optional smaller export
+python scripts/combine_videos.py recordings/SESSION_FOLDER --width 1280 --height 720 --fps 30
+```
+
+## Measured screen-flash synchronization (one-frame target)
+
+Arrival timestamps include camera/link/decoder latency. USB-C transmitter/receiver
+buffering can vary, so uncalibrated exports are explicitly labeled **arrival time**.
+A common Start button and equal playback duration do not establish exposure sync.
+
+1. Start acquisition and wait until all detected GoPros are recording. Point all
+   GoPros and Neon at the same screen; keep the camera views steady during the burst.
+2. Click **SYNC FLASH**. The screen produces three white pulses. Draw-completion
+   timestamps and clip/burst IDs are saved in XDF and `raw/session.json`; matching event
+   labels are forwarded to Neon. Acquisition continues independently of the display.
+3. Complete and stop the session. If **SYNC FLASH** was pressed, calibration runs
+   automatically after the original files finish saving. The detector searches for
+   neighboring image patches that show the same complete three-flash sequence;
+   weak background brightness changes are filtered relative to the strongest
+   matching screen contrast before testing for competing timing patterns;
+   no screen-selection dialog is needed. Each recorded GoPro clip needs a visible
+   complete burst while it is recording. All feeds must pass the one-frame checks.
+4. Successful calibration automatically exports **`sync_streams.xdf`** and the
+   flash-corrected **`combined.mp4`** (unless `--no-combined-video` was specified).
+   Optional `--sync-gopro-videos` copies also use the calibration. If detection is
+   ambiguous or fails validation, the console and session manifest explain why;
+   the original recordings and arrival-time combined export remain available,
+   and no synchronized XDF is produced. Sessions without flashes retain their
+   existing arrival-time export behavior.
+
+For an existing recording, run these commands. `--auto` detects the screen; omit
+it to select the flashing screen patch manually if automatic detection failed.
+The tool uses two flashes for an offset and holds the third out for a check.
+
+```powershell
+python scripts/calibrate_sync.py recordings/SESSION_FOLDER --auto
+python scripts/sync_xdf.py recordings/SESSION_FOLDER
+python scripts/combine_videos.py recordings/SESSION_FOLDER --require-calibration
+```
+
+If `sync_diagnostics/sync_calibration.json` already exists, skip the calibration command. Exports
+never overwrite earlier XDFs or combined videos; repeats receive numbered names.
+
+`sync_streams.xdf` retains **all original streams**, changing only video-frame
+timestamps and their header/footer metadata. GoPro clip clocks, continuous GoPro
+frame clocks, Neon scene, and Neon scene-with-gaze frame clocks use the same
+corrections as the combined video. EEG/Cyton, standalone gaze, events, status,
+and all their LSL clock-offset chunks are copied unchanged. It contains frame
+indices and timing; the actual video images remain in the MP4 files. Keep the
+session folder together. `sync_streams.json` records the source hash, calibration,
+affected stream IDs, and limitations; provenance is also embedded in video headers.
+Continuous GoPro frame clocks interpolate corrections across gaps between clips
+and hold the nearest correction before/after recorded clips, explicitly reported
+as extrapolation. Original timestamps and files remain in `raw/streams.xdf` and CSVs.
+
+The tool writes `sync_diagnostics/sync_calibration.json` only if all selected sources pass the
+one-frame test, including the cross-camera spread on the third flash. At 30 fps,
+one frame is approximately 33.3 ms. The annotated Neon copy uses the raw Neon
+calibration because their frame indices/timestamps correspond. Ambiguous patterns,
+poor contrast, missing flashes, or excessive measured disagreement fail explicitly.
+New calibrations interpolate each brightness-threshold crossing between adjacent
+frames, storing its fractional position instead of rounding every transition to
+a frame boundary. These are timing estimates, not additional captured frames.
+For Neon, valid source-phone timestamps form the video clock, avoiding variations
+in PC delivery time. GoPro uses its saved PC arrival clock because no sensor clock
+was recorded. Both corrected XDF frame streams and video exports use this same
+mapping; Neon gaze charts use the matching fractional source-clock anchors.
+Existing whole-frame calibrations remain readable without modification.
+`--max-delay` on `calibrate_sync.py` changes the search range (default 10 seconds).
+The detector checks measured ON/OFF pulse durations to distinguish the flashes
+from the bright preview returning afterward. Only candidates within the one-frame
+limit count as competing matches. Calibration failures identify the affected video;
+brightness traces and the selected screen rectangle are saved in `sync_diagnostics`
+for inspection. For repeatable selection, `--roi-config ROIS.json` accepts a JSON
+object mapping each original video filename to `[x, y, width, height]` in original
+image pixels. Select an unobstructed patch inside the flashing screen, avoiding
+reflections, borders, and hands.
+
+This automatic calibration checks the **first complete flash burst in each recording**.
+It applies a fixed measured offset; it cannot guarantee one-frame alignment later
+if buffering delay/drift changes. The report states this scope. The screen timestamps
+are software draw times, not measured photons. For EEG-to-video exposure validation,
+a photodiode/hardware reference recorded by the acquisition system would be needed.
+LSL handles host-clock offsets; device latency still needs measurement, as described
+in the [LSL synchronization documentation](https://labstreaminglayer.readthedocs.io/info/time_synchronization.html).
+
+For manually checked start/end/periodic matches, `video_sync.py` lists recorded flash
+IDs and adds explicit frame correspondences. The default manual model interpolates
+measured offsets between anchors; outside their span it holds the closest measured
+offset. Original timestamps are preserved. Add at least two matches per original
+video; these manual matches do not establish independent validation by themselves.
+
+```powershell
+python scripts/video_sync.py recordings/SESSION_FOLDER
+python scripts/video_sync.py recordings/SESSION_FOLDER --video GoPro_1_CLIP.mp4 --frame 123 --burst BURST_ID --phase ON_1
+```
+
+Calibrated mosaic tiles say **flash-corrected**; their measurement reports are saved
+in `raw/session.json`. Previously generated `_aligned.mp4`/`combined.mp4` files do not
+change retrospectively; rerun the compositor after calibration. Old sessions without
+recorded flashes cannot be calibrated automatically by this protocol.
+
+## Devices
+
+- **GoPros:** Connect powered USB data cables/hub and turn cameras on. Close
+  GoPro Webcam Utility. The script discovers cameras via their USB network
+  adapters and sorts them by serial number. Four preview slots are the default;
+  testing with two connected cameras works, with two empty slots. Camera serials
+  and URLs are stored in `raw/session.json` to identify each file. More than four
+  cameras can be shown using `--gopro-count`. Cameras are discovered at startup;
+  restart to add a camera connected later. Allow Python inbound UDP on the USB
+  network interfaces if required by Windows Firewall.
+- **Offline Ethernet:** Internet is not required for streaming or local exports.
+  A switch-only setup needs static IP addresses on both phone and laptop, or a
+  local DHCP router. See [OFFLINE_NETWORK.md](OFFLINE_NETWORK.md). The packaged
+  `neon_connection.json` saves the phone IP for the double-click launcher;
+  **Check Neon Connection.bat** tests scene and gaze without recording.
+- **Neon:** Open Companion with the glasses connected, on the same network as
+  the PC. Discovery is automatic, or set `--neon-address 192.168.1.42`. By default,
+  the program starts a Companion recording and stops/saves that recording on
+  exit, in addition to saving received scene video and gaze locally. Configure
+  wearer/workspace/template requirements in Companion first. Use
+  `--no-neon-recording` if managing the Companion recording yourself; this still
+  saves the received scene video and gaze on the PC. A failed start is reported
+  as an error and does not stop an already-running phone recording.
+- **Cyton, existing setup:** Start the board in OpenBCI GUI and enable each desired
+  LSL output (EEG, accelerometer, and any other outputs you use). The program
+  records **all advertised streams and every channel**, including non-EEG streams.
+  These streams are already live on LSL; the program subscribes without duplicating
+  their outlets. It also records other external
+  LSL streams, including event markers and any existing Neon relay. Discovery
+  continues during the session so late streams are picked up.
+- **Cyton, direct connection:** Use `--cyton-port COM3` (substitute your dongle's
+  COM port) to acquire/publish EEG through BrainFlow. Close the board connection
+  in OpenBCI GUI first. The default board ID is 0 (Cyton); use `--board-id 2` for
+  Cyton with Daisy. Direct acquisition publishes and records `Cyton_EEG`,
+  `Cyton_Accel`, `Cyton_Analog`, `Cyton_Other`, `Cyton_Package`, `Cyton_Timestamp`,
+  `Cyton_Markers`, and `Cyton_Raw`, using the channel groups in the board description.
+  `Cyton_Raw` includes every BrainFlow row. Auxiliary values depend on the board's
+  current mode; publishing a channel does not enable a different hardware mode.
+  ECG/EMG/EOG row aliases are not duplicated as additional physical sensors.
+  GUI-derived outputs such as processed band power still require the GUI to publish
+  them; direct acquisition does not fabricate them.
+
+```powershell
+# Direct Cyton, explicit Neon address, all GoPros, live view
+python scripts/record_session.py --view --cyton-port COM3 --neon-address 192.168.1.42 --label pilot01
+
+# Record without preview; Cyton comes from the existing OpenBCI LSL stream
+python scripts/record_session.py --label pilot01
+
+# Also save a copy of the Neon scene with the red circle burned in
+python scripts/record_session.py --view --record-gaze-overlay
+
+# Test the entire recording/preview pipeline without connecting any hardware
+python scripts/record_session.py --simulate --view --duration 15 --label demo
+
+# Only record existing LSL streams
+python scripts/record_session.py --no-gopro --no-neon
+```
+
+Use `--no-gopro` or `--no-neon` to disable a device family. Use
+`--no-external-lsl` for only streams created by this program, or repeat
+`--lsl-name` to filter external streams by name. Omit this filter to include all
+Cyton/OpenBCI outputs. Stream
+names/types/channel metadata are retained in the XDF. Numeric acquisition rates
+remain independent of the preview refresh rate. The selected stream's plot shows
+every channel, centered and vertically offset for display; recordings retain original values.
+
+## Saved files and timing
+
+Each run creates a unique timestamped folder under `recordings/`. Source files
+are in `raw/`; combined exports, synced XDF exports and `sync_diagnostics/` stay
+at the top level. Pass the timestamped folder to calibration/export commands.
+
+| File | Contents |
+| --- | --- |
+| `raw/streams.xdf` | Gaze, EEG, GoPro status/frame clocks, Neon frame clock, markers, external LSL |
+| `raw/GoPro_<slot>_<recording-title>.mp4` | Received GoPro webcam videos for each Start/Stop interval |
+| `raw/GoPro_<slot>_<recording-title>_aligned.mp4` | Optional equal-duration playback copies |
+| `raw/Neon_Scene.mp4` | Received Neon scene video, without gaze burned into the image |
+| `raw/Neon_Scene_Gaze.mp4` | Optional annotated copy, enabled by `--record-gaze-overlay` |
+| `raw/*.frames.csv` | Zero-based encoded frame index, LSL timestamp, source Unix timestamp if available |
+| `combined*.mp4`, `combined*.frames.csv` | Combined video and frame/sample mapping |
+| `sync_streams*.xdf`, `sync_streams*.json` | Video-synced XDF and export report |
+| `sync_diagnostics/` | Flash traces, diagnostic images and `sync_calibration.json` |
+| `raw/session.json` | Settings, camera identities, Companion recording ID, timing policy, counts and errors |
+
+The original-video `.frames.csv` columns are `frame_index`, `lsl_timestamp`, and
+`source_unix_seconds`. The second column is the PC/LSL alignment clock. The third
+is an optional timestamp supplied by the source (available for Neon, unavailable
+for GoPro webcam frames). New CSVs leave unavailable values **blank**; older CSVs
+contain `nan` (Not a Number) as a missing-value marker. That is not a failed frame
+or an error in the second-column LSL timestamp. Numeric XDF streams continue using
+NaN for this optional channel because a numeric channel cannot contain a blank.
+
+GoPros use webcam mode: **video is saved on the PC, not on the cameras' SD
+cards**. The Companion's original recording remains on the phone/its normal
+Pupil storage; this script does not download it. PC recordings capture frames
+and gaze delivered by the real-time API, which may omit samples under load;
+the Companion recording is the source for full device data. Audio and Neon eye
+camera videos are not captured by this script.
+
+Video clocks and CSV indices correspond to the locally encoded frames. MP4s
+use a constant playback rate (`--gopro-fps` and `--neon-fps`, default 30), so use
+the saved timestamps for alignment, especially when frames are delayed or lost.
+GoPro timestamps mark PC frame receipt, not exposure. Neon gaze/scene timestamps
+also mark PC receipt; their original phone timestamps are saved in a separate
+channel/CSV column. The red circle matches the closest received gaze sample to
+the scene using these original phone timestamps, within 100 ms. It scales from
+the original scene dimensions to the preview, and hides for stale, non-finite,
+out-of-frame or not-worn gaze. The optional annotated MP4 uses gaze received when
+the frame is saved; late gaze may therefore appear in preview but not in that
+saved frame. Original scene video and gaze remain available for offline matching.
+The separate gaze preview shows the last two seconds in scene pixel coordinates.
+
+These arrival clocks provide approximate cross-device alignment and include
+network/decode latency; they are not a claim of exposure-level synchronization.
+BrainFlow PC timestamps map to LSL using the session-start PC clock offset.
+External LSL timestamps stay unchanged, with measured LSL clock offsets stored
+separately. A display-only adjustment handles external streams using a foreign
+epoch; it does not repair such timestamps in the saved XDF.
+
+An unavailable/stalled device is reported while the other devices continue.
+Check console messages, preview frame ages and `raw/session.json` for missing data.
+Worker failures produce a nonzero exit status. Stop normally and wait for
+"Saved session" so MP4s and XDF footers are finalized; force-killing the process
+can leave unfinished videos. Each encoder runs in its device worker; if the PC
+cannot encode all cameras fast enough, lower camera resolution or use a faster
+PC. Preview images alone are resized; saved frames retain received resolution.
+
+GoPro decoding starts immediately after the webcam command to reduce lost startup
+headers. H.264 messages such as `non-existing PPS`, `decode_slice_header error`,
+and `no frame!` can occur while the decoder waits for headers/a keyframe, or when
+packets are lost. They do not by themselves mean the whole recording failed.
+Check that preview frame ages stay low and that MP4/frame counts increase. If
+decodable video stops, the worker reports its stall rather than silently claiming
+to record. Idle marker/event streams say `Listening (no recent events)`; events
+need not arrive continuously.
+
+API references: [Pupil Labs simple API](https://pupil-labs.github.io/pl-realtime-api/v1.6.0/api/simple/)
+and [BrainFlow board API](https://brainflow.readthedocs.io/en/stable/UserAPI.html).
+
+## Verification
+
+```powershell
+python -m unittest discover -s scripts/tests -t scripts -v
+```
+
+Tests exercise synthetic acquisition, XDF readback, frame/CSV/XDF correspondence,
+late external streams, and video-writer failure. Hardware/network operation still
+needs a session with the actual cameras, glasses and board.

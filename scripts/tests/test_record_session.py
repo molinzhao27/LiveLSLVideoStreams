@@ -1,0 +1,413 @@
+import csv
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")
+import numpy as np
+import pyxdf
+from pylsl import StreamInfo, StreamOutlet, local_clock
+
+import record_session as app
+
+
+def read_streams(path):
+    streams, _ = pyxdf.load_xdf(str(path), synchronize_clocks=False, dejitter_timestamps=False)
+    return {s["info"]["name"][0]: s for s in streams}
+
+
+class RecordingTests(unittest.TestCase):
+    def test_shutdown_automatically_calibrates_then_exports_after_flash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder]))
+            sink = app.VideoSink(session, "Neon_Scene", 30)
+            sink.write(np.zeros((48, 64, 3), np.uint8), local_clock())
+            sink.close()
+            session.manifest["sync_flashes"] = [{"phase": "BEGIN"}]
+            order = []
+
+            def calibrate(path, **kwargs):
+                self.assertTrue(kwargs["automatic"])
+                self.assertTrue(json.loads((path/"raw/session.json").read_text())["finished"])
+                self.assertIn("Neon_Scene_Frames", read_streams(path/"raw/streams.xdf"))
+                order.append("calibrate")
+
+            def export(path):
+                order.append("xdf")
+                return path/"sync_streams.xdf"
+
+            def combine(path, **kwargs):
+                self.assertTrue(kwargs["require_calibration"])
+                order.append("combine")
+
+            with patch("calibrate_sync.calibrate_session", side_effect=calibrate), \
+                    patch("sync_xdf.export_synced_xdf", side_effect=export), \
+                    patch("combine_videos.combine_session", side_effect=combine):
+                session.close()
+            self.assertEqual(order, ["calibrate", "xdf", "combine"])
+            self.assertEqual(session.manifest["video_sync"]["xdf"], "sync_streams.xdf")
+
+    def test_failed_auto_calibration_keeps_recordings_without_synced_xdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            sink = app.VideoSink(session, "Neon_Scene", 30)
+            sink.write(np.zeros((48, 64, 3), np.uint8), local_clock())
+            sink.close()
+            session.manifest["sync_flashes"] = [{"phase": "BEGIN"}]
+            with patch("calibrate_sync.calibrate_session", side_effect=ValueError("Missing flash")), \
+                    patch("sync_xdf.export_synced_xdf") as export:
+                session.close()
+            export.assert_not_called()
+            self.assertEqual(session.manifest["video_sync"]["status"], "calibration_failed")
+            self.assertIn("Neon_Scene_Frames", read_streams(session.path/"raw/streams.xdf"))
+            self.assertTrue((session.raw_path/"Neon_Scene.mp4").exists())
+
+    def test_sync_flash_draws_before_timestamping_and_saves_three_pulses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder]))
+            plotting = MagicMock()
+            flash = app.SyncFlash(session, pyplot=plotting)
+            try:
+                flash.start()
+                figure = flash.figure
+                for _ in range(7):
+                    with patch("record_session.time.monotonic", return_value=flash.due):
+                        flash.tick()
+                self.assertIsNone(flash.figure)
+                phases = [entry["phase"] for entry in session.manifest["sync_flashes"]]
+                self.assertEqual(phases, ["BEGIN","ON_1","OFF_1","ON_2","OFF_2","ON_3","OFF_3","END"])
+                self.assertEqual(figure.canvas.draw.call_count, 7)
+                self.assertEqual(figure.canvas.flush_events.call_count, 7)
+                self.assertTrue(all("SYNC_FLASH" in session.neon_events.get_nowait() for _ in phases))
+            finally:
+                session.close()
+
+    def test_gopro_group_buttons_split_clips_emit_titles_and_export_common_timeline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--view", "--manual-gopro-recording", "--sync-gopro-videos"]))
+            session.gopro_targets = {f"GoPro_{i+1}" for i in range(4)}
+            recorders = [app.GoProRecorder(session, name) for name in sorted(session.gopro_targets)]
+            frame = np.zeros((48, 64, 3), np.uint8)
+            base = local_clock()
+            try:
+                for recorder in recorders:
+                    recorder.write(frame, base)
+                self.assertFalse(session.manifest["videos"])
+                for offset in (1, 3):
+                    with patch.object(app, "local_clock", return_value=base+offset):
+                        session.start_gopros()
+                        session.start_gopros()  # Duplicate clicks are idempotent.
+                    for i, recorder in enumerate(recorders):
+                        recorder.write(frame, base+offset+.01+i*.01)
+                    with patch.object(app, "local_clock", return_value=base+offset+1):
+                        session.stop_gopros()
+                        session.stop_gopros()
+                    for recorder in recorders:
+                        recorder.write(frame, base+offset+1.1)
+                self.assertEqual(len(session.gopro_clips), 2)
+                self.assertNotEqual(session.gopro_clips[0]["title"], session.gopro_clips[1]["title"])
+            finally:
+                for recorder in recorders:
+                    recorder.close()
+                session.close()
+            self.assertEqual(len(session.manifest["videos"]), 8)
+            self.assertTrue(all(v["frames"] == 1 for v in session.manifest["videos"]))
+            self.assertEqual(len(session.manifest["aligned_videos"]), 8)
+            for aligned in session.manifest["aligned_videos"]:
+                self.assertEqual(aligned["frames"], 30)
+                self.assertGreater(aligned["held_frames"], 0)
+                capture = cv2.VideoCapture(str(session.raw_path / aligned["file"]))
+                try:
+                    self.assertEqual(int(capture.get(cv2.CAP_PROP_FRAME_COUNT)), 30)
+                finally:
+                    capture.release()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            events = streams["Session_Events"]
+            for i, clip in enumerate(session.gopro_clips):
+                self.assertEqual(events["time_series"][2*i], ["GOPRO_RECORDING_START " + clip["title"]])
+                self.assertEqual(events["time_series"][2*i+1], ["GOPRO_RECORDING_STOP " + clip["title"]])
+                self.assertEqual(events["time_stamps"][2*i], clip["start_lsl"])
+                self.assertEqual(events["time_stamps"][2*i+1], clip["stop_lsl"])
+
+    def test_gopro_auto_start_waits_for_all_detected_cameras(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder]))
+            session.gopro_targets = {"GoPro_1", "GoPro_2"}
+            try:
+                session.camera_ready("GoPro_1")
+                self.assertFalse(session.gopro_clips)
+                session.camera_ready("GoPro_2")
+                self.assertEqual(len(session.gopro_clips), 1)
+                session.stop_gopros()
+                session.camera_ready("GoPro_1")
+                self.assertEqual(len(session.gopro_clips), 1, "Stopped recordings must not restart themselves")
+            finally:
+                session.close()
+
+    def test_gaze_overlay_matches_phone_time_and_scales_coordinates(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        gaze = [(999, [320, 180, 1, 10.02]), (1000, [900, 600, 1, 10.5])]
+        # Source is twice the preview resolution; arrival times are irrelevant.
+        painted = app.gaze_on_scene(frame, 10, (1280, 720), gaze)
+        red = (painted[:, :, 2] > 180) & (painted[:, :, 0] < 20)
+        y, x = np.nonzero(red)
+        self.assertGreater(len(x), 20)
+        self.assertAlmostEqual(float(x.mean()), 160, delta=1)
+        self.assertAlmostEqual(float(y.mean()), 90, delta=1)
+        self.assertFalse(frame.any(), "Overlay must not change the original recording frame")
+        for point in ([320, 180, 1, 11], [320, 180, 0, 10],
+                      [float("nan"), 180, 1, 10], [1281, 180, 1, 10]):
+            np.testing.assert_array_equal(app.gaze_on_scene(frame, 10, (1280, 720), [(0, point)]), frame)
+        np.testing.assert_array_equal(app.gaze_on_scene(frame, 10, (1280, 720),
+            [(0, [320,180,1,9.98]), (1, [320,180,0,10])]), frame)
+
+    def test_optional_overlay_video_and_original_have_matching_clocks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(app.main(["--simulate", "--record-gaze-overlay", "--duration", ".5", "--out-dir", folder]), 0)
+            directory = next(Path(folder).iterdir())
+            streams = read_streams(directory / "raw/streams.xdf")
+            np.testing.assert_array_equal(streams["Neon_Scene_Frames"]["time_stamps"],
+                                          streams["Neon_Scene_Gaze_Frames"]["time_stamps"])
+            frames = []
+            for name in ("Neon_Scene", "Neon_Scene_Gaze"):
+                capture = cv2.VideoCapture(str(directory / "raw" / (name + ".mp4")))
+                try:
+                    ok, frame = capture.read()
+                    self.assertTrue(ok)
+                    frames.append(frame.astype(float))
+                finally:
+                    capture.release()
+            self.assertGreater(np.abs(frames[0] - frames[1]).sum(), 1000)
+
+    def test_external_streams_with_same_source_id_stay_separate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--lsl-name", "CytonTest"]))
+            outlets = [StreamOutlet(StreamInfo("CytonTest_"+name, kind, len(values), 0,
+                        "float32", "openbcigui-"+session.path.name))
+                       for name, kind, values in [("EEG", "EEG", [1,2]), ("Accel", "Accelerometer", [3,4,5]),
+                                                  ("Analog", "Analog", [6])]]
+            session.spawn("External LSL", app.external_lsl_worker, session)
+            try:
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    for outlet, values in zip(outlets, ([1,2], [3,4,5], [6])):
+                        outlet.push_sample(values)
+                    time.sleep(.04)
+                    with session.lock:
+                        if len(session.series) == 3 and all(len(v) > 2 for v in session.series.values()):
+                            break
+                else:
+                    self.fail("Not all Cyton test streams arrived")
+                self.assertEqual(sorted(len(v[-1][1]) for v in session.series.values()), [1,2,3])
+            finally:
+                session.close()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            self.assertEqual(set(streams), {"Session_Events", "CytonTest_EEG", "CytonTest_Accel", "CytonTest_Analog"})
+
+    def test_four_cameras_neon_eeg_and_video_timing_roundtrip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(app.main(["--simulate", "--duration", "1.2", "--out-dir", folder]), 0)
+            directory = next(Path(folder).iterdir())
+            streams = read_streams(directory / "raw/streams.xdf")
+            manifest = json.loads((directory / "raw/session.json").read_text())
+            self.assertEqual(set(streams), {"Session_Events", "Cyton_EEG", "Cyton_Accel", "Neon_Gaze",
+                                           *[v["name"] + "_Frames" for v in manifest["videos"]],
+                                           *[f"GoPro_{i}_StreamFrames" for i in range(1, 5)]})
+            self.assertFalse(manifest["errors"])
+            self.assertTrue(manifest["finished"])
+            for stream in streams.values():
+                self.assertEqual(int(stream["footer"]["info"]["sample_count"][0]), len(stream["time_stamps"]))
+            self.assertEqual(len(manifest["videos"]), 5)
+            self.assertGreater(len(streams["Cyton_EEG"]["time_stamps"]), 100)
+            for video in manifest["videos"]:
+                capture = cv2.VideoCapture(str(directory / "raw" / video["file"]))
+                try:
+                    frames = 0
+                    while capture.read()[0]:
+                        frames += 1
+                finally:
+                    capture.release()
+                with (directory / "raw" / video["frame_times"]).open() as file:
+                    rows = list(csv.DictReader(file))
+                if video["name"].startswith("GoPro_"):
+                    self.assertTrue(all(row["source_unix_seconds"] == "" for row in rows))
+                else:
+                    self.assertTrue(all(float(row["source_unix_seconds"]) > 0 for row in rows))
+                clock = streams[video["name"] + "_Frames"]
+                self.assertGreater(frames, 5)
+                self.assertEqual(frames, len(rows))
+                self.assertEqual(frames, video["frames"])
+                np.testing.assert_array_equal(clock["time_series"][:, 0], np.arange(frames))
+                np.testing.assert_allclose(clock["time_stamps"], [float(r["lsl_timestamp"]) for r in rows], rtol=0, atol=1e-8)
+            title = manifest["gopro_recordings"][0]["title"]
+            self.assertEqual(streams["Session_Events"]["time_series"], [["SESSION_START"],
+                ["GOPRO_RECORDING_START " + title], ["GOPRO_RECORDING_STOP " + title], ["SESSION_STOP"]])
+
+    def test_preview_records_while_rendering(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(app.main(["--simulate", "--view", "--duration", ".8", "--out-dir", folder]), 0)
+            directory = next(Path(folder).iterdir())
+            manifest = json.loads((directory / "raw/session.json").read_text())
+            self.assertTrue(all(v["frames"] > 0 for v in manifest["videos"]))
+
+    def test_failed_video_writer_is_reported_and_xdf_finalized(self):
+        with tempfile.TemporaryDirectory() as folder:
+            writer = MagicMock()
+            writer.isOpened.return_value = False
+            with patch("cv2.VideoWriter", return_value=writer):
+                code = app.main(["--simulate", "--duration", ".2", "--out-dir", folder])
+            self.assertEqual(code, 1)
+            directory = next(Path(folder).iterdir())
+            manifest = json.loads((directory / "raw/session.json").read_text())
+            self.assertIn("Could not open MP4 writer", manifest["errors"][0]["error"])
+            self.assertTrue(manifest["finished"])
+            writer.release.assert_called()
+            self.assertIn("SESSION_STOP", read_streams(directory / "raw/streams.xdf")["Session_Events"]["time_series"][-1])
+
+    def test_late_external_lsl_stream_is_recorded_without_duplicate_owned_streams(self):
+        with tempfile.TemporaryDirectory() as folder:
+            args = app.parse_args(["--out-dir", folder, "--no-gopro", "--no-neon", "--lsl-name", "IntegrationLate"])
+            session = app.Session(args)
+            session.spawn("External LSL", app.external_lsl_worker, session)
+            outlet = None
+            try:
+                time.sleep(1.2)
+                info = StreamInfo("IntegrationLate", "EEG", 2, 0, "float32", "integration-late-" + session.path.name)
+                outlet = StreamOutlet(info)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    outlet.push_sample([1.25, -2.5], local_clock())
+                    time.sleep(.03)
+                    with session.lock:
+                        if any(len(values) > 3 for key, values in session.series.items() if key.startswith("LSL:")):
+                            break
+                else:
+                    self.fail("Late stream did not arrive")
+            finally:
+                session.close()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            self.assertEqual(set(streams), {"Session_Events", "IntegrationLate"})
+            np.testing.assert_allclose(streams["IntegrationLate"]["time_series"],
+                                       np.tile([1.25, -2.5], (len(streams["IntegrationLate"]["time_stamps"]), 1)))
+
+    def test_cyton_drains_final_samples_and_releases_board(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--cyton-port", "COM_TEST"]))
+            board = MagicMock()
+            from brainflow.board_shim import BoardShim
+            description = BoardShim.get_board_descr(0)
+            data = np.arange(48, dtype=float).reshape(24, 2)
+            data[22] = [time.time(), time.time() + .004]
+            def get_data():
+                session.stop.set()
+                return data
+            board.get_board_data.side_effect = get_data
+            with patch("brainflow.board_shim.BoardShim") as shim:
+                shim.return_value = board
+                shim.get_sampling_rate.return_value = 250
+                shim.get_timestamp_channel.return_value = 22
+                shim.get_num_rows.return_value = 24
+                shim.get_board_descr.return_value = description
+                try:
+                    app.cyton_worker(session)
+                finally:
+                    session.close()
+            board.stop_stream.assert_called_once()
+            board.release_session.assert_called_once()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            self.assertEqual(len(streams["Cyton_EEG"]["time_stamps"]), 4)
+            np.testing.assert_allclose(streams["Cyton_EEG"]["time_stamps"][:2], data[22] + session.unix_to_lsl)
+            expected_rows = {"EEG": list(range(1, 9)), "Accel": [9, 10, 11], "Analog": [19, 20, 21],
+                             "Other": list(range(12, 19)), "Package": [0], "Timestamp": [22], "Markers": [23]}
+            self.assertEqual(set(streams), {"Session_Events", "Cyton_Raw", *["Cyton_"+key for key in expected_rows]})
+            for name, indices in expected_rows.items():
+                np.testing.assert_allclose(streams["Cyton_"+name]["time_series"][:2], data[indices].T)
+
+    def test_neon_does_not_stop_recording_it_did_not_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--neon-address", "127.0.0.1"]))
+            device = MagicMock()
+            device.recording_start.side_effect = RuntimeError("already recording")
+            with patch("pupil_labs.realtime_api.simple.Device", return_value=device):
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "already recording"):
+                        app.neon_worker(session)
+                finally:
+                    session.close()
+            device.recording_stop_and_save.assert_not_called()
+            device.close.assert_called_once()
+
+    def test_fourth_gopro_uses_its_interface_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            session.gopro_targets = {"GoPro_4"}
+            session.start_gopros()
+            camera = MagicMock()
+            camera.label = "HERO13/0042"
+            camera.base_url = "http://172.20.142.51:8080"
+            camera.host_ip = "172.20.142.55"
+            # Cameras may ignore the requested unique port and use 8554.
+            camera.webcam_start_auto.return_value = {"port": 8554}
+            capture = MagicMock()
+            capture.isOpened.return_value = True
+            capture.grab.return_value = True
+            def retrieve():
+                session.stop.set()
+                return True, np.zeros((48, 64, 3), dtype=np.uint8)
+            capture.retrieve.side_effect = retrieve
+            status_camera = MagicMock()
+            status_camera.raw_status.return_value = {}
+            with patch("cv2.VideoCapture", return_value=capture) as capture_factory, \
+                 patch("gopro_control.GoProHttp", return_value=status_camera):
+                try:
+                    app.gopro_worker(session, camera, 3)
+                finally:
+                    session.close()
+            camera.webcam_start_auto.assert_called_once_with(port=8557, resolution=None)
+            self.assertIn("udp://@172.20.142.55:8554", capture_factory.call_args.args[0])
+            capture.release.assert_called_once()
+            camera.webcam_stop.assert_called_once()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            recorded = next(v for v in session.manifest["videos"] if v.get("camera_slot") == "GoPro_4")
+            self.assertEqual(len(streams[recorded["name"] + "_Frames"]["time_stamps"]), 1)
+
+    def test_neon_saves_original_timestamps_and_stops_owned_recording(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--neon-address", "127.0.0.1"]))
+            device = MagicMock()
+            device.recording_start.return_value = "recording-123"
+            gaze_sent = threading.Event()
+            def gaze(**kwargs):
+                if not gaze_sent.is_set():
+                    gaze_sent.set()
+                    return SimpleNamespace(x=100, y=200, worn=True, timestamp_unix_seconds=1234.5)
+                time.sleep(.01)
+                return None
+            def frame(**kwargs):
+                gaze_sent.wait(1)
+                session.stop.set()
+                return SimpleNamespace(bgr_pixels=np.zeros((48, 64, 3), np.uint8), timestamp_unix_seconds=1234.6)
+            device.receive_gaze_datum.side_effect = gaze
+            device.receive_scene_video_frame.side_effect = frame
+            with patch("pupil_labs.realtime_api.simple.Device", return_value=device):
+                try:
+                    app.neon_worker(session)
+                finally:
+                    session.close()
+            device.recording_stop_and_save.assert_called_once()
+            device.close.assert_called_once()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            np.testing.assert_allclose(streams["Neon_Gaze"]["time_series"][0], [100, 200, 1, 1234.5])
+            self.assertEqual(streams["Neon_Scene_Frames"]["time_series"][0, 1], 1234.6)
+            self.assertGreater(streams["Neon_Scene_Frames"]["time_stamps"][0], 1234.6)
+
+
+if __name__ == "__main__":
+    unittest.main()

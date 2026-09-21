@@ -1,0 +1,95 @@
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from combine_videos import combine_session, grid_shape
+
+
+class CombinedVideoTests(unittest.TestCase):
+    def clip(self, root, name, stamps, color, slot=None, title=None):
+        path = root / (name + ".mp4")
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (64, 48))
+        self.assertTrue(writer.isOpened())
+        try:
+            for _ in stamps:
+                writer.write(np.full((48, 64, 3), color, np.uint8))
+        finally:
+            writer.release()
+        with path.with_suffix(".frames.csv").open("w", newline="") as file:
+            rows = csv.writer(file)
+            rows.writerow(["frame_index", "lsl_timestamp", "source_unix_seconds"])
+            rows.writerows((i,t,"") for i,t in enumerate(stamps))
+        return {"name": name, "file": path.name, "frame_times": path.with_suffix(".frames.csv").name,
+                "frames": len(stamps), "fps": 10, "camera_slot": slot, "recording_title": title}
+
+    def test_grid_adapts_to_any_feed_count(self):
+        self.assertEqual([grid_shape(n) for n in (1,2,3,4,5,6,7,9,10)],
+                         [(1,1),(1,2),(2,2),(2,2),(2,3),(2,3),(3,3),(3,3),(3,4)])
+
+    def test_neon_and_gopro_align_with_gaps_and_overlay_is_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            videos = [
+                self.clip(root, "GoPro_first", [10,10.1], (0,0,255), "GoPro_1", "first"),
+                self.clip(root, "GoPro_second", [10.4,10.5], (255,0,0), "GoPro_1", "second"),
+                self.clip(root, "Neon_Scene", [10.1,10.3,10.5], (255,255,255)),
+                self.clip(root, "Neon_Scene_Gaze", [10.1,10.3,10.5], (0,255,0)),
+            ]
+            # Empty/unconnected camera must not reserve a tile or require a file.
+            videos.append({"name": "GoPro_4", "frames": 0})
+            manifest = {"finished": "test", "videos": videos, "gopro_recordings": [
+                {"title": "first", "start_lsl": 10, "stop_lsl": 10.2},
+                {"title": "second", "start_lsl": 10.4, "stop_lsl": 10.6}]}
+            (root / "session.json").write_text(json.dumps(manifest))
+            result = combine_session(root, fps=10, width=320, height=240)
+            self.assertEqual(result["feeds"], ["GoPro_1", "Neon scene + gaze"])
+            with self.assertRaisesRegex(ValueError, "Missing measured calibration"):
+                combine_session(root, fps=10, width=320, height=240, require_calibration=True)
+            self.assertEqual((result["rows"],result["columns"]), (1,2))
+            with (root / result["frame_times"]).open() as file:
+                mapping = list(csv.DictReader(file))
+            self.assertEqual(mapping[0]["Neon scene + gaze_frame_index"], "-1")
+            self.assertEqual(mapping[1]["Neon scene + gaze_frame_index"], "0")
+            self.assertEqual(mapping[2]["Neon scene + gaze_frame_index"], "0")
+            self.assertEqual(mapping[2]["GoPro_1_frame_index"], "-1")
+            self.assertEqual(mapping[4]["GoPro_1_file"], "GoPro_second.mp4")
+            capture = cv2.VideoCapture(str(root / result["file"]))
+            try:
+                decoded = []
+                while True:
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    decoded.append(frame)
+            finally:
+                capture.release()
+            self.assertEqual(len(decoded), result["frames"])
+            self.assertGreater(decoded[1][130,240,1], 200)  # Neon green tile, not raw white scene.
+            self.assertLess(decoded[0][130,240].max(), 40)   # Neon has not started yet.
+            self.assertLess(decoded[2][130,80].max(), 40)    # GoPro recording paused.
+            self.assertGreater(decoded[4][130,80,0], 200)    # Same slot, second blue clip.
+            original_bytes = (root / result["file"]).read_bytes()
+            rerun = combine_session(root, fps=10, width=320, height=240)
+            self.assertEqual(rerun["file"], "combined_2.mp4")
+            self.assertEqual((root / result["file"]).read_bytes(), original_bytes)
+
+    def test_five_feeds_use_six_cell_grid_and_empty_sessions_are_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = {"finished": "test", "videos": []}
+            (root / "session.json").write_text(json.dumps(manifest))
+            self.assertIsNone(combine_session(root))
+            manifest["videos"] = [self.clip(root, f"GoPro_{i+1}", [20], (20*i,40,80)) for i in range(5)]
+            (root / "session.json").write_text(json.dumps(manifest))
+            result = combine_session(root, fps=10, width=384, height=256)
+            self.assertEqual((result["rows"],result["columns"]), (2,3))
+            self.assertEqual(len(result["feeds"]), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
