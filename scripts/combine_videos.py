@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import math
+import tempfile
 from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
@@ -147,53 +148,65 @@ def combine_session(folder, fps=30, width=1920, height=1080, require_calibration
         suffix += 1
         output = root / f"combined_{suffix}.mp4"
     sidecar = output.with_suffix(".frames.csv")
-    writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
-    progress_step = max(1, frame_count // 10)
-    try:
-        if not writer.isOpened():
-            raise RuntimeError(f"Cannot write {output}")
-        with sidecar.open("w", newline="", encoding="utf-8") as file:
-            log = csv.writer(file)
-            log.writerow(["frame_index", "lsl_timestamp", *[column for label in groups
-                for column in (label+"_file", label+"_frame_index", label+"_source_lsl_timestamp")],
-                *(panel.columns() if panel else [])])
-            for i in range(frame_count):
-                stamp = start + i/fps
-                canvas = np.zeros((height, width, 3), dtype=np.uint8)
-                mapping = [i, f"{stamp:.9f}"]
-                for tile_index, (label, clips) in enumerate(groups.items()):
-                    active = None
-                    for clip in clips:
-                        if clip.end <= stamp:
-                            clip.close()
-                        elif clip.start <= stamp:
-                            active = clip
-                            break
-                    frame, source_index = active.at(stamp) if active else (None, -1)
-                    row, col = divmod(tile_index, columns)
-                    x, y = col*width//columns, row*height//rows
-                    tile_w, tile_h = (col+1)*width//columns-x, (row+1)*height//rows-y
-                    age = stamp-active.stamps[source_index] if source_index >= 0 else 0
-                    calibrated = active is not None and active.calibration["mode"] != "arrival_time_only"
-                    timing_label = " [flash-corrected]" if calibrated else " [arrival time]"
-                    draw_tile(canvas, (x, y, tile_w, tile_h), label + timing_label, frame, age)
-                    mapping.extend([active.path.name if source_index >= 0 else "", source_index,
-                                    active.stamps[source_index] if source_index >= 0 else ""])
-                if panel:
-                    row, col = divmod(len(groups), columns)
-                    x, y = col*width//columns, row*height//rows
-                    tile_w, tile_h = (col+1)*width//columns-x, (row+1)*height//rows-y
-                    data_image = panel.render(tile_w, tile_h, stamp, start)
-                    canvas[y:y+tile_h, x:x+tile_w] = cv2.resize(data_image, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
-                    mapping.extend(panel.mapping(stamp))
-                writer.write(canvas)
-                log.writerow(mapping)
-                if i % progress_step == 0:
-                    print(f"Combined video: {100*i/frame_count:.0f}% ({len(feeds)} tiles)", flush=True)
-    finally:
-        writer.release()
-        for clip in all_clips:
-            clip.close()
+    with tempfile.TemporaryDirectory(dir=root, prefix=".combined_") as folder:
+        temporary_video = Path(folder) / output.name
+        temporary_csv = Path(folder) / sidecar.name
+        writer = None
+        progress_step = max(1, frame_count // 10)
+        try:
+            writer = cv2.VideoWriter(str(temporary_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            if not writer.isOpened():
+                raise RuntimeError(f"Cannot write {output}")
+            with temporary_csv.open("w", newline="", encoding="utf-8") as file:
+                log = csv.writer(file)
+                log.writerow(["frame_index", "lsl_timestamp", *[column for label in groups
+                    for column in (label+"_file", label+"_frame_index", label+"_source_lsl_timestamp")],
+                    *(panel.columns() if panel else [])])
+                for i in range(frame_count):
+                    stamp = start + i/fps
+                    canvas = np.zeros((height, width, 3), dtype=np.uint8)
+                    mapping = [i, f"{stamp:.9f}"]
+                    for tile_index, (label, clips) in enumerate(groups.items()):
+                        active = None
+                        for clip in clips:
+                            if clip.end <= stamp:
+                                clip.close()
+                            elif clip.start <= stamp:
+                                active = clip
+                                break
+                        frame, source_index = active.at(stamp) if active else (None, -1)
+                        row, col = divmod(tile_index, columns)
+                        x, y = col*width//columns, row*height//rows
+                        tile_w, tile_h = (col+1)*width//columns-x, (row+1)*height//rows-y
+                        age = stamp-active.stamps[source_index] if source_index >= 0 else 0
+                        calibrated = active is not None and active.calibration["mode"] != "arrival_time_only"
+                        timing_label = " [flash-corrected]" if calibrated else " [arrival time]"
+                        draw_tile(canvas, (x, y, tile_w, tile_h), label + timing_label, frame, age)
+                        mapping.extend([active.path.name if source_index >= 0 else "", source_index,
+                                        active.stamps[source_index] if source_index >= 0 else ""])
+                    if panel:
+                        row, col = divmod(len(groups), columns)
+                        x, y = col*width//columns, row*height//rows
+                        tile_w, tile_h = (col+1)*width//columns-x, (row+1)*height//rows-y
+                        data_image = panel.render(tile_w, tile_h, stamp, start)
+                        canvas[y:y+tile_h, x:x+tile_w] = cv2.resize(data_image, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+                        mapping.extend(panel.mapping(stamp))
+                    writer.write(canvas)
+                    log.writerow(mapping)
+                    if i % progress_step == 0:
+                        print(f"Combined video: {100*i/frame_count:.0f}% ({len(feeds)} tiles)", flush=True)
+        finally:
+            if writer is not None:
+                writer.release()
+            for clip in all_clips:
+                clip.close()
+        # Publish only finalized files. Windows rename refuses existing exports.
+        temporary_csv.rename(sidecar)
+        try:
+            temporary_video.rename(output)
+        except BaseException:
+            sidecar.unlink()
+            raise
     result = {"file": output.name, "frame_times": sidecar.name, "frames": frame_count,
               "fps": fps, "width": width, "height": height, "rows": rows, "columns": columns,
               "feeds": feeds, "start_lsl": start, "stop_lsl": end,

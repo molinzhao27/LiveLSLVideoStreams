@@ -23,6 +23,148 @@ def read_streams(path):
 
 
 class RecordingTests(unittest.TestCase):
+    def test_shutdown_save_failure_stops_workers_and_closes_xdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            session.gopro_targets = {"GoPro_1"}
+            session.start_gopros()
+            cleaned_up = threading.Event()
+            ready = threading.Event()
+
+            def producer():
+                ready.set()
+                session.stop.wait(2)
+                cleaned_up.set()
+
+            worker = session.spawn("Test producer", producer)
+            self.assertTrue(ready.wait(2))
+            with patch.object(session, "save_manifest", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    session.close()
+            self.assertTrue(session.stop.is_set())
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(cleaned_up.is_set())
+            self.assertTrue(session.writer._f.closed)
+            self.assertEqual(session.errors[0]["source"], "Stop recording")
+            self.assertIn("SESSION_STOP", read_streams(session.raw_path / "streams.xdf")["Session_Events"]["time_series"][-1])
+
+    def test_stop_marker_failure_still_finalizes_xdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            session.marker("SESSION_START")
+            with patch.object(session, "marker", side_effect=OSError("marker write failed")):
+                session.close()
+            self.assertTrue(session.writer._f.closed)
+            self.assertEqual(session.errors[0]["source"], "Session stop marker")
+            self.assertEqual(len(read_streams(session.raw_path / "streams.xdf")["Session_Events"]["time_stamps"]), 1)
+
+    def run_mock_lsl(self, session, inlets):
+        """Run consumers synchronously so discovery/retry tests need no timing sleeps."""
+        info = StreamInfo("TestExternal", "EEG", 1, 0, "float32", "test-external")
+        errors = []
+        attempts = []
+
+        def spawn(name, consume, discovered):
+            attempts.append(discovered)
+            try:
+                consume(discovered)
+            except Exception as exc:
+                errors.append(exc)
+            if len(attempts) == len(inlets):
+                session.stop.set()
+            worker = MagicMock()
+            worker.is_alive.return_value = False
+            return worker
+
+        for inlet in inlets:
+            inlet.info.return_value = info
+        with patch.object(app, "StreamInlet", side_effect=inlets), \
+                patch.object(app, "resolve_streams", return_value=[info]), \
+                patch.object(session, "spawn", side_effect=spawn), \
+                patch.object(session.stop, "wait", return_value=False):
+            app.external_lsl_worker(session)
+        return errors
+
+    def test_external_lsl_retries_failed_connection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            first, second = MagicMock(), MagicMock()
+            first.open_stream.side_effect = app.LslTimeoutError("connection timed out")
+            second.time_correction.return_value = 0.0
+
+            def pull(**kwargs):
+                session.stop.set()
+                return [[42.0]], [local_clock()]
+
+            second.pull_chunk.side_effect = pull
+            try:
+                errors = self.run_mock_lsl(session, [first, second])
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], app.LslTimeoutError)
+                first.close_stream.assert_called_once()
+                second.close_stream.assert_called_once()
+            finally:
+                session.close()
+            stream = read_streams(session.raw_path / "streams.xdf")["TestExternal"]
+            np.testing.assert_array_equal(stream["time_series"], [[42.0]])
+
+    def test_external_lsl_keeps_one_consumer_for_an_active_stream(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            info = StreamInfo("TestExternal", "EEG", 1, 0, "float32", "test-external")
+            worker = MagicMock()
+            worker.is_alive.return_value = True
+            discoveries = 0
+
+            def resolve(**kwargs):
+                nonlocal discoveries
+                discoveries += 1
+                if discoveries == 3:
+                    session.stop.set()
+                return [info]
+
+            try:
+                with patch.object(app, "resolve_streams", side_effect=resolve), \
+                        patch.object(session, "spawn", return_value=worker) as spawn, \
+                        patch.object(session.stop, "wait", return_value=False):
+                    app.external_lsl_worker(session)
+                spawn.assert_called_once()
+            finally:
+                session.close()
+
+    def test_clock_query_timeout_does_not_drop_samples(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            inlet = MagicMock()
+            inlet.time_correction.side_effect = app.LslTimeoutError("clock timed out")
+
+            def pull(**kwargs):
+                session.stop.set()
+                return [[42.0]], [local_clock()]
+
+            inlet.pull_chunk.side_effect = pull
+            try:
+                self.assertEqual(self.run_mock_lsl(session, [inlet]), [])
+            finally:
+                session.close()
+            stream = read_streams(session.raw_path / "streams.xdf")["TestExternal"]
+            np.testing.assert_array_equal(stream["time_series"], [[42.0]])
+
+    def test_clock_offset_write_failure_propagates_and_closes_inlet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            inlet = MagicMock()
+            inlet.time_correction.return_value = 0.0
+            try:
+                with patch.object(session.writer, "write_clock_offset", side_effect=OSError("disk full")):
+                    errors = self.run_mock_lsl(session, [inlet])
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], OSError)
+                inlet.pull_chunk.assert_not_called()
+                inlet.close_stream.assert_called_once()
+            finally:
+                session.close()
+
     def test_shutdown_automatically_calibrates_then_exports_after_flash(self):
         with tempfile.TemporaryDirectory() as folder:
             session = app.Session(app.parse_args(["--out-dir", folder]))

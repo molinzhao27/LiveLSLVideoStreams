@@ -25,6 +25,7 @@ from session_layout import PACKAGE_ROOT, calibration_path
 
 import numpy as np
 from pylsl import StreamInfo, StreamInlet, StreamOutlet, local_clock, resolve_streams
+from pylsl.util import TimeoutError as LslTimeoutError
 
 from xdf_writer import XdfWriter
 from neon_connection import DEFAULT_CONFIG, connect_neon, connection_settings
@@ -141,7 +142,10 @@ class Session:
         with self.lock:
             self.errors.append({"source": name, "error": str(exc), "time": time.time()})
         self.set_status(name, f"ERROR: {exc}")
-        self.save_manifest()
+        try:
+            self.save_manifest()
+        except OSError as save_error:
+            print(f"Could not save session error: {save_error}", flush=True)
 
     def spawn(self, name, fn, *args):
         def guarded():
@@ -228,8 +232,10 @@ class Session:
                 self.start_gopros()
 
     def request_stop(self):
-        self.stop_gopros()
-        self.stop.set()
+        try:
+            self.stop_gopros()
+        finally:
+            self.stop.set()
 
     def preview_frame(self, name, frame, stamp, source_unix=float("nan")):
         import cv2
@@ -263,13 +269,18 @@ class Session:
                     dict(self.status), dict(self.series_labels))
 
     def close(self):
-        self.request_stop()
+        try:
+            self.request_stop()
+        except Exception as exc:
+            self.fail("Stop recording", exc)
         # Producers own their resources and must finish before XDF is finalized.
         for worker in self.workers:
             while worker.is_alive():
                 worker.join(1)
         try:
             self.marker("SESSION_STOP")
+        except Exception as exc:
+            self.fail("Session stop marker", exc)
         finally:
             with self.lock:
                 self.manifest["sample_counts"] = self.writer.sample_counts
@@ -669,7 +680,7 @@ def cyton_worker(session):
 
 def external_lsl_worker(session):
     """Discover late streams; each inlet drains separately from discovery/UI."""
-    seen = set()
+    consumers = {}
 
     def consume(info):
         inlet = StreamInlet(info, max_buflen=60, recover=True)
@@ -684,11 +695,12 @@ def external_lsl_worker(session):
                 if local_clock() >= due:
                     try:
                         correction = inlet.time_correction(timeout=.05)
+                    except LslTimeoutError:
+                        due = local_clock() + 1
+                    else:
                         with session.lock:
                             session.writer.write_clock_offset(sid, local_clock(), correction)
                         due = local_clock() + 5
-                    except Exception:
-                        due = local_clock() + 1
                 samples, stamps = inlet.pull_chunk(timeout=.05, max_samples=4096)
                 if samples:
                     with session.lock:
@@ -712,6 +724,7 @@ def external_lsl_worker(session):
             inlet.close_stream()
 
     while not session.stop.is_set():
+        consumers = {key: worker for key, worker in consumers.items() if worker.is_alive()}
         for info in resolve_streams(wait_time=1):
             if session.stop.is_set():
                 break
@@ -720,9 +733,8 @@ def external_lsl_worker(session):
             if session.args.lsl_name and not any(n.lower() in info.name().lower() for n in session.args.lsl_name):
                 continue
             key = info.uid()
-            if key not in seen:
-                seen.add(key)
-                session.spawn("LSL " + info.name(), consume, info)
+            if key not in consumers:
+                consumers[key] = session.spawn("LSL " + info.name(), consume, info)
         session.stop.wait(2)
 
 
@@ -1047,8 +1059,10 @@ def main(argv=None):
         traceback.print_exc()
     finally:
         print("Stopping acquisition and finalizing recordings...", flush=True)
-        session.close()
-        signal.signal(signal.SIGINT, previous)
+        try:
+            session.close()
+        finally:
+            signal.signal(signal.SIGINT, previous)
     return 1 if session.errors else 0
 
 

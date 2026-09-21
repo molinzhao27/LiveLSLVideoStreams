@@ -150,6 +150,9 @@ class XdfWriter:
         """Append a chunk of samples. `samples` is a sequence of per-sample sequences."""
         state = self._streams[stream_id]
         n = len(samples)
+        timestamps = np.asarray(timestamps, dtype="<f8")
+        if timestamps.shape != (n,):
+            raise ValueError("Expected exactly one timestamp per sample")
         if n == 0:
             return
 
@@ -160,16 +163,21 @@ class XdfWriter:
             for stamp, sample in zip(timestamps, samples):
                 parts.append(b"\x08" + struct.pack("<d", float(stamp)))
                 values = sample if isinstance(sample, (list, tuple)) else [sample]
+                if len(values) != state.n_channels:
+                    raise ValueError(f"Expected {state.n_channels} channels per sample")
                 for value in values:
                     raw = str(value).encode("utf-8")
                     parts.append(_varlen(len(raw)) + raw)
             content = b"".join(parts)
         else:
+            values = np.asarray(samples)
+            if values.shape != (n, state.n_channels):
+                raise ValueError(f"Expected {state.n_channels} channels per sample")
             records = np.empty(n, dtype=state.record_dtype)
             # 8 means "an 8-byte timestamp follows"; 0 would mean "deduce it".
             records["flag"] = 8
-            records["ts"] = np.asarray(timestamps, dtype="<f8")
-            records["vals"] = np.asarray(samples).reshape(n, state.n_channels)
+            records["ts"] = timestamps
+            records["vals"] = values
             content = body + records.tobytes()
 
         self._write_chunk(TAG_SAMPLES, content)
@@ -207,10 +215,12 @@ class XdfWriter:
         if self._closed:
             return
         self._closed = True
-        self._write_boundary()
-        for state in self._streams.values():
-            self._write_footer(state)
-        self._f.close()
+        try:
+            self._write_boundary()
+            for state in self._streams.values():
+                self._write_footer(state)
+        finally:
+            self._f.close()
 
     @property
     def sample_counts(self) -> dict[int, int]:

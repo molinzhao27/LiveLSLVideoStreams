@@ -3,11 +3,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from combine_videos import combine_session, grid_shape
+from combine_videos import TimedClip, combine_session, grid_shape
 
 
 class CombinedVideoTests(unittest.TestCase):
@@ -30,6 +31,54 @@ class CombinedVideoTests(unittest.TestCase):
     def test_grid_adapts_to_any_feed_count(self):
         self.assertEqual([grid_shape(n) for n in (1,2,3,4,5,6,7,9,10)],
                          [(1,1),(1,2),(2,2),(2,2),(2,3),(2,3),(3,3),(3,3),(3,4)])
+
+    def test_failed_decode_leaves_no_export_and_retry_uses_original_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = self.clip(root, "Neon_Scene", [10, 10.1], (0, 0, 255))
+            manifest_file = root / "session.json"
+            manifest_file.write_text(json.dumps({"finished": "test", "videos": [video]}))
+            original_manifest = manifest_file.read_bytes()
+            original_at = TimedClip.at
+
+            def fail_second_frame(clip, stamp):
+                self.assertFalse((root / "combined.mp4").exists())
+                self.assertFalse((root / "combined.frames.csv").exists())
+                if clip.index >= 0:
+                    raise RuntimeError("decode failed")
+                return original_at(clip, stamp)
+
+            with patch.object(TimedClip, "at", fail_second_frame):
+                with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                    combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+            self.assertFalse(list(root.glob("combined*")))
+            self.assertFalse(list(root.glob(".combined_*")))
+            self.assertEqual(manifest_file.read_bytes(), original_manifest)
+            result = combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+            self.assertEqual(result["file"], "combined.mp4")
+            self.assertTrue((root / result["frame_times"]).exists())
+
+    def test_failed_video_rename_removes_published_csv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = self.clip(root, "Neon_Scene", [10], (0, 0, 255))
+            manifest_file = root / "session.json"
+            manifest_file.write_text(json.dumps({"finished": "test", "videos": [video]}))
+            original_manifest = manifest_file.read_bytes()
+            original_rename = Path.rename
+
+            def rename(path, target):
+                if Path(target).name == "combined.mp4":
+                    self.assertTrue((root / "combined.frames.csv").exists())
+                    raise OSError("rename failed")
+                return original_rename(path, target)
+
+            with patch.object(Path, "rename", rename):
+                with self.assertRaisesRegex(OSError, "rename failed"):
+                    combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+            self.assertFalse(list(root.glob("combined*")))
+            self.assertFalse(list(root.glob(".combined_*")))
+            self.assertEqual(manifest_file.read_bytes(), original_manifest)
 
     def test_neon_and_gopro_align_with_gaps_and_overlay_is_not_duplicated(self):
         with tempfile.TemporaryDirectory() as folder:
