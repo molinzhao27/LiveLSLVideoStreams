@@ -23,6 +23,39 @@ def read_streams(path):
 
 
 class RecordingTests(unittest.TestCase):
+    def test_failed_session_startup_closes_xdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            writer = app.XdfWriter(Path(folder) / "partial.xdf")
+            with patch.object(app, "XdfWriter", return_value=writer), \
+                    patch.object(app.Session, "save_manifest", side_effect=OSError("manifest failed")):
+                with self.assertRaisesRegex(OSError, "manifest failed"):
+                    app.Session(app.parse_args(["--out-dir", folder]))
+            self.assertTrue(writer._f.closed)
+
+    def test_stop_wakes_producers_before_saving_boundaries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            try:
+                def stop_cameras():
+                    self.assertTrue(session.stop.is_set())
+                    raise OSError("slow or failed storage")
+
+                with patch.object(session, "stop_gopros", side_effect=stop_cameras):
+                    with self.assertRaises(OSError):
+                        session.request_stop()
+            finally:
+                session.close()
+
+    def test_repeated_close_preserves_completed_recording_and_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            session.close()
+            before = {name: (session.raw_path / name).read_bytes() for name in ("session.json", "streams.xdf")}
+            session.close()
+            self.assertFalse(session.errors)
+            for name, contents in before.items():
+                self.assertEqual((session.raw_path / name).read_bytes(), contents)
+
     def test_shutdown_save_failure_stops_workers_and_closes_xdf(self):
         with tempfile.TemporaryDirectory() as folder:
             session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))

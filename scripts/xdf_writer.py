@@ -101,12 +101,17 @@ class XdfWriter:
         self._next_id = 1
         self._closed = False
 
-        self._f.write(XDF_MAGIC)
-        self._write_chunk(
-            TAG_FILE_HEADER,
-            b'<?xml version="1.0"?><info><version>1.0</version></info>',
-        )
-        self._write_boundary()
+        try:
+            self._f.write(XDF_MAGIC)
+            self._write_chunk(
+                TAG_FILE_HEADER,
+                b'<?xml version="1.0"?><info><version>1.0</version></info>',
+            )
+            self._write_boundary()
+        except BaseException:
+            self._closed = True
+            self._f.close()
+            raise
 
     def __enter__(self) -> "XdfWriter":
         return self

@@ -94,6 +94,8 @@ class Session:
         self.raw_path.mkdir()
         self.stop = threading.Event()
         self.lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self.writer = XdfWriter(self.raw_path / "streams.xdf")
         self.workers = []
         self.outlets = []
@@ -124,8 +126,13 @@ class Session:
                 "video": "constant-rate MP4; use frame CSV or XDF for actual timing",
             },
         }
-        self.markers = self.outlet("Session_Events", "Markers", [("event", "")], 0, "string")
-        self.save_manifest()
+        try:
+            self.markers = self.outlet("Session_Events", "Markers", [("event", "")], 0, "string")
+            self.save_manifest()
+        except BaseException:
+            self.stop.set()
+            self.writer.close()
+            raise
 
     def save_manifest(self):
         with self.lock:
@@ -234,10 +241,9 @@ class Session:
                 self.start_gopros()
 
     def request_stop(self):
-        try:
-            self.stop_gopros()
-        finally:
-            self.stop.set()
+        # Wake producers before writing stop markers or flushing the manifest.
+        self.stop.set()
+        self.stop_gopros()
 
     def preview_frame(self, name, frame, stamp, source_unix=float("nan")):
         import cv2
@@ -271,6 +277,12 @@ class Session:
                     dict(self.status), dict(self.series_labels))
 
     def close(self):
+        """Finalize once, even when two callers request shutdown together."""
+        with self._close_lock:
+            if not self._closed:
+                self._finalize()
+
+    def _finalize(self):
         try:
             self.request_stop()
         except Exception as exc:
@@ -286,7 +298,10 @@ class Session:
         finally:
             with self.lock:
                 self.manifest["sample_counts"] = self.writer.sample_counts
-                self.writer.close()
+                try:
+                    self.writer.close()
+                finally:
+                    self._closed = True
                 self.manifest["finished"] = datetime.now().astimezone().isoformat()
                 self.manifest["status"] = self.status
         # Calibration reads the completed manifest and finalized original files.

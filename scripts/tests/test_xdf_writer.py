@@ -10,6 +10,15 @@ from xdf_writer import XdfWriter
 
 
 class XdfWriterTests(unittest.TestCase):
+    def test_header_failure_closes_the_new_file(self):
+        from unittest.mock import MagicMock
+        file = MagicMock()
+        file.write.side_effect = OSError("disk full")
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "open", return_value=file):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                XdfWriter(Path(folder) / "streams.xdf")
+        file.close.assert_called_once()
+
     def test_existing_recording_is_never_truncated(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "streams.xdf"
