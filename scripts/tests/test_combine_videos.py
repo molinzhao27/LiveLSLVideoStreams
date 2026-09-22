@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -66,7 +66,6 @@ class CombinedVideoTests(unittest.TestCase):
             for name, content in saved.items():
                 self.assertEqual((root / first[name]).read_bytes(), content)
             existing = set(root.iterdir())
-            from unittest.mock import MagicMock
             capture = MagicMock()
             capture.read.side_effect = [(True, np.zeros((48, 64, 3), np.uint8)), (False, None)]
             with patch("cv2.VideoCapture", return_value=capture):
@@ -121,6 +120,53 @@ class CombinedVideoTests(unittest.TestCase):
             self.assertFalse(list(root.glob("combined*")))
             self.assertFalse(list(root.glob(".combined_*")))
             self.assertEqual(manifest_file.read_bytes(), original_manifest)
+
+    def test_failed_manifest_publication_preserves_previous_export_and_allows_retry(self):
+        for operation in ("write_text", "replace"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                video = self.clip(root, "Neon_Scene", [10], (0, 0, 255))
+                manifest_file = root / "session.json"
+                manifest_file.write_text(json.dumps({"finished": "test", "videos": [video]}))
+                combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+                before = {path: path.read_bytes() for path in root.iterdir() if path.is_file()}
+                original = getattr(Path, operation)
+
+                def fail_manifest(path, *args, **kwargs):
+                    if path.name == "session.json" and path.parent.name.startswith(".combined_"):
+                        raise OSError("manifest publication failed")
+                    return original(path, *args, **kwargs)
+
+                with patch.object(Path, operation, fail_manifest):
+                    with self.assertRaisesRegex(OSError, "manifest publication failed"):
+                        combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+                self.assertEqual(set(root.iterdir()), set(before))
+                for path, content in before.items():
+                    self.assertEqual(path.read_bytes(), content)
+                result = combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+                self.assertEqual(result["file"], "combined_2.mp4")
+
+    def test_encoder_close_failure_still_releases_all_decoders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            videos = [self.clip(root, name, [10], (0, 0, 255)) for name in ("GoPro_1", "Neon_Scene")]
+            (root / "session.json").write_text(json.dumps({"finished": "test", "videos": videos}))
+            writer = MagicMock()
+            writer.isOpened.return_value = True
+            writer.release.side_effect = OSError("encoder close failed")
+            closed = []
+            original = TimedClip.close
+
+            def close(clip):
+                closed.append(clip.path.name)
+                original(clip)
+
+            with patch("cv2.VideoWriter", return_value=writer), patch.object(TimedClip, "close", close):
+                with self.assertRaisesRegex(OSError, "encoder close failed"):
+                    combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+            self.assertEqual(set(closed), {v["file"] for v in videos})
+            self.assertFalse(list(root.glob("combined*")))
+            self.assertFalse(list(root.glob(".combined_*")))
 
     def test_neon_and_gopro_align_with_gaps_and_overlay_is_not_duplicated(self):
         with tempfile.TemporaryDirectory() as folder:

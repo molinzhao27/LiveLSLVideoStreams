@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
+from session_lock import locked_session
 
 import numpy as np
 
@@ -134,11 +135,14 @@ def _xml_content(sid, element):
     return struct.pack("<I", sid)+ET.tostring(element, encoding="utf-8", xml_declaration=True)
 
 
+@locked_session
 def export_synced_xdf(folder):
     root = session_root(folder).resolve()
     manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))
     if not manifest.get("finished"):
         raise ValueError("Stop recording before exporting")
+    if manifest.get("xdf_finalized") is False:
+        raise ValueError("Source XDF finalization failed; inspect the session errors before exporting")
     source = raw_file(root, "streams.xdf")
     headers = {}
     for tag, content, _ in chunks(source):

@@ -56,6 +56,53 @@ class RecordingTests(unittest.TestCase):
             for name, contents in before.items():
                 self.assertEqual((session.raw_path / name).read_bytes(), contents)
 
+    def test_manifest_retry_does_not_repeat_stop_marker_or_exports(self):
+        for failed_write in (1, 2):
+            with self.subTest(failed_write=failed_write), tempfile.TemporaryDirectory() as folder:
+                session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+                save = session.save_manifest
+                writes = 0
+
+                def save_once_recovered():
+                    nonlocal writes
+                    writes += 1
+                    if writes == failed_write:
+                        raise OSError("temporary manifest failure")
+                    save()
+
+                with patch.object(session, "save_manifest", side_effect=save_once_recovered), \
+                        patch.object(session, "_export_recording") as export:
+                    with self.assertRaisesRegex(OSError, "temporary manifest failure"):
+                        session.close()
+                    self.assertFalse(session._closed)
+                    original = (session.raw_path / "streams.xdf").read_bytes()
+                    session.close()
+                    self.assertEqual(export.call_count, 1)
+                self.assertEqual((session.raw_path / "streams.xdf").read_bytes(), original)
+                events = read_streams(session.raw_path / "streams.xdf")["Session_Events"]["time_series"]
+                self.assertEqual(events, [["SESSION_STOP"]])
+                manifest = json.loads((session.raw_path / "session.json").read_text())
+                self.assertTrue(manifest["finished"])
+                self.assertTrue(manifest["xdf_finalized"])
+                self.assertTrue(session._closed)
+
+    def test_failed_xdf_footer_is_reported_and_skips_automatic_exports(self):
+        from sync_xdf import export_synced_xdf
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder]))
+            with patch.object(session.writer, "_write_footer", side_effect=OSError("footer write failed")), \
+                    patch.object(session, "_export_recording") as export:
+                session.close()
+                session.close()
+            export.assert_not_called()
+            self.assertTrue(session.writer._f.closed)
+            manifest = json.loads((session.raw_path / "session.json").read_text())
+            self.assertTrue(manifest["finished"])
+            self.assertFalse(manifest["xdf_finalized"])
+            self.assertEqual(manifest["errors"][0]["source"], "XDF finalization")
+            with self.assertRaisesRegex(ValueError, "Source XDF finalization failed"):
+                export_synced_xdf(session.path)
+
     def test_shutdown_save_failure_stops_workers_and_closes_xdf(self):
         with tempfile.TemporaryDirectory() as folder:
             session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
@@ -523,12 +570,13 @@ class RecordingTests(unittest.TestCase):
                     for outlet, values in zip(outlets, ([1,2], [3,4,5], [6])):
                         outlet.push_sample(values)
                     time.sleep(.04)
-                    with session.lock:
+                    with session.preview_lock:
                         if len(session.series) == 3 and all(len(v) > 2 for v in session.series.values()):
                             break
                 else:
                     self.fail("Not all Cyton test streams arrived")
-                self.assertEqual(sorted(len(v[-1][1]) for v in session.series.values()), [1,2,3])
+                with session.preview_lock:
+                    self.assertEqual(sorted(len(v[-1][1]) for v in session.series.values()), [1,2,3])
             finally:
                 session.close()
             streams = read_streams(session.raw_path / "streams.xdf")
@@ -608,7 +656,7 @@ class RecordingTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     outlet.push_sample([1.25, -2.5], local_clock())
                     time.sleep(.03)
-                    with session.lock:
+                    with session.preview_lock:
                         if any(len(values) > 3 for key, values in session.series.items() if key.startswith("LSL:")):
                             break
                 else:

@@ -80,7 +80,13 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
         def close_with_snapshot(figure=None):
             if snapshot and hasattr(figure, "savefig"):
                 Path(snapshot).parent.mkdir(parents=True, exist_ok=True)
-                figure.savefig(snapshot)
+                if hasattr(figure.canvas, "buffer_rgba"):
+                    from matplotlib.image import imsave
+                    # Inspect the displayed buffer, including blits, instead of
+                    # doing a fresh render that could conceal a cache defect.
+                    imsave(snapshot, np.asarray(figure.canvas.buffer_rgba()))
+                else:
+                    figure.savefig(snapshot)
             return original_close(figure)
 
         # Native canvases may override the event loop, so instrument their class.

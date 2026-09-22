@@ -3,7 +3,7 @@ pylsl
 opencv-python
 requests
 psutil
-matplotlib
+matplotlib>=3.7
 pupil-labs-realtime-api
 brainflow
 # For the combined video's LSL data panel, XDF inspection, and integration tests:

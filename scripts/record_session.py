@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from session_layout import PACKAGE_ROOT, calibration_path
+from session_lock import session_lock
 
 import numpy as np
 from pylsl import StreamInfo, StreamInlet, StreamOutlet, local_clock, resolve_streams
@@ -94,8 +95,11 @@ class Session:
         self.raw_path.mkdir()
         self.stop = threading.Event()
         self.lock = threading.RLock()
+        self.preview_lock = threading.RLock()
         self._close_lock = threading.Lock()
         self._closed = False
+        self._recording_finalized = False
+        self._exports_started = False
         self.writer = XdfWriter(self.raw_path / "streams.xdf")
         self.workers = []
         self.outlets = []
@@ -141,7 +145,7 @@ class Session:
             temp.replace(self.raw_path / "session.json")
 
     def set_status(self, name, value):
-        with self.lock:
+        with self.preview_lock:
             changed = self.status.get(name) != value
             self.status[name] = value
         if changed:
@@ -249,7 +253,7 @@ class Session:
         import cv2
         h, w = frame.shape[:2]
         small = cv2.resize(frame, (min(w, 640), max(1, round(h * min(w, 640) / w))))
-        with self.lock:
+        with self.preview_lock:
             self.frames[name] = (stamp, small, source_unix, (w, h))
 
     def sync_flash_marker(self, burst, phase):
@@ -263,17 +267,20 @@ class Session:
         self.save_manifest()
 
     def preview_data(self, name, samples, stamps, label=None):
-        with self.lock:
+        records = [(float(t), list(v)) for t, v in zip(stamps, samples)]
+        with self.preview_lock:
             buf = self.series.setdefault(name, deque(maxlen=20000))
-            buf.extend((float(t), list(v)) for t, v in zip(stamps, samples))
+            buf.extend(records)
             cutoff = local_clock() - max(self.args.window, 2)
             while buf and buf[0][0] < cutoff:
                 buf.popleft()
             self.series_labels[name] = label or name
 
-    def snapshot(self):
-        with self.lock:
-            return (dict(self.frames), {k: list(v) for k, v in self.series.items()},
+    def snapshot(self, series_names=None):
+        """Copy display histories without holding the recording/write lock."""
+        with self.preview_lock:
+            names = self.series if series_names is None else series_names
+            return (dict(self.frames), {k: list(self.series[k]) for k in names if k in self.series},
                     dict(self.status), dict(self.series_labels))
 
     def close(self):
@@ -283,29 +290,63 @@ class Session:
                 self._finalize()
 
     def _finalize(self):
+        if not self._recording_finalized:
+            self._finish_recording()
+        with session_lock(self.path):
+            self._save_and_export()
+
+    def _save_and_export(self):
+        # A failed manifest write can be retried without writing another stop
+        # marker, closing a producer twice, or repeating completed exports.
+        # Keep successful manual composites made between two save attempts.
+        saved = json.loads((self.raw_path / "session.json").read_text(encoding="utf-8"))
+        combined = {v["file"]: v for v in saved.get("combined_videos", [])}
+        combined.update({v["file"]: v for v in self.manifest.get("combined_videos", [])})
+        if combined:
+            self.manifest["combined_videos"] = list(combined.values())
+        self.save_manifest()
+        if not self._exports_started:
+            self._exports_started = True
+            if self.manifest["xdf_finalized"]:
+                self._export_recording()
+        self.save_manifest()
+        self._closed = True
+        print(f"Saved session: {self.path}", flush=True)
+
+    def _finish_recording(self):
         try:
             self.request_stop()
         except Exception as exc:
             self.fail("Stop recording", exc)
         # Producers own their resources and must finish before XDF is finalized.
+        notice_at = time.monotonic() + 5
         for worker in self.workers:
             while worker.is_alive():
                 worker.join(1)
+                if worker.is_alive() and time.monotonic() >= notice_at:
+                    print(f"Waiting for {worker.name} to release recording resources...", flush=True)
+                    notice_at = time.monotonic() + 5
         try:
             self.marker("SESSION_STOP")
         except Exception as exc:
             self.fail("Session stop marker", exc)
-        finally:
-            with self.lock:
-                self.manifest["sample_counts"] = self.writer.sample_counts
-                try:
-                    self.writer.close()
-                finally:
-                    self._closed = True
-                self.manifest["finished"] = datetime.now().astimezone().isoformat()
-                self.manifest["status"] = self.status
-        # Calibration reads the completed manifest and finalized original files.
-        self.save_manifest()
+        with self.lock:
+            self.manifest["sample_counts"] = self.writer.sample_counts
+            self.manifest["xdf_finalized"] = False
+            try:
+                self.writer.close()
+                self.manifest["xdf_finalized"] = True
+            except Exception as exc:
+                # XdfWriter always closes its file, even if a footer/flush fails.
+                # Keep that failure visible and do not export an incomplete XDF.
+                self.fail("XDF finalization", exc)
+            self.manifest["finished"] = datetime.now().astimezone().isoformat()
+            with self.preview_lock:
+                self.manifest["status"] = dict(self.status)
+            self._recording_finalized = True
+
+    def _export_recording(self):
+        """Best-effort derived files, after source files and manifest are saved."""
         calibrated = False
         if self.manifest.get("sync_flashes") and any(v.get("frames", 0) for v in self.manifest["videos"]):
             try:
@@ -337,7 +378,6 @@ class Session:
                         self.manifest["aligned_videos"].append(result)
                     except Exception as exc:
                         self.fail("GoPro alignment", exc)
-        self.save_manifest()
         if not self.args.no_combined_video and any(v.get("frames", 0) for v in self.manifest["videos"]):
             try:
                 from combine_videos import combine_session
@@ -346,15 +386,15 @@ class Session:
                     self.manifest.setdefault("combined_videos", []).append(result)
             except Exception as exc:
                 self.fail("Combined video", exc)
-        print(f"Saved session: {self.path}", flush=True)
 
 
 class VideoSink:
     """One encoded frame has exactly one CSV row and one XDF clock sample."""
 
-    def __init__(self, session, name, fps, metadata=None, preview_name=None):
+    def __init__(self, session, name, fps, metadata=None, preview_name=None, preview=True):
         self.session, self.name, self.fps = session, name, fps
         self.preview_name = preview_name or name
+        self.preview_enabled = preview
         self.path = session.raw_path / (safe_name(name) + ".mp4")
         self.csv_path = self.path.with_suffix(".frames.csv")
         self.writer = None
@@ -388,7 +428,8 @@ class VideoSink:
         if self.count % 30 == 0:
             self.file.flush()
         # Only preview is downsampled; the saved frame above keeps its resolution.
-        self.session.preview_frame(self.preview_name, frame, stamp, source_unix)
+        if self.preview_enabled:
+            self.session.preview_frame(self.preview_name, frame, stamp, source_unix)
 
     def close(self):
         try:
@@ -444,12 +485,17 @@ class GoProRecorder:
             self.title = clip["title"]
             self.sink = VideoSink(self.session, self.name + "_" + self.title, self.session.args.gopro_fps,
                                  {**self.metadata, "recording_title": self.title, "camera_slot": self.name},
-                                 preview_name=self.name)
+                                 preview=False)
         self.sink.write(frame, stamp)
 
 
 def align_gopro_video(path, frame_times, start, stop, fps):
     """Make an equal-duration playback copy; disclose every held/blank frame."""
+    with session_lock(Path(path).parent):
+        return _align_gopro_video(path, frame_times, start, stop, fps)
+
+
+def _align_gopro_video(path, frame_times, start, stop, fps):
     import cv2
     from video_sync import corrected_timestamps, read_frame_times
     if (stop is None or not all(math.isfinite(v) for v in (start, stop, fps))
@@ -632,7 +678,7 @@ def neon_worker(session):
         sink = VideoSink(session, "Neon_Scene", args.neon_fps)
         if args.record_gaze_overlay:
             overlay_sink = VideoSink(session, "Neon_Scene_Gaze", args.neon_fps,
-                {"gaze_overlay": "nearest received gaze within 100 ms on phone clock"})
+                {"gaze_overlay": "nearest received gaze within 100 ms on phone clock"}, preview=False)
         gaze_stream = session.outlet("Neon_Gaze", "Gaze", [
             ("gaze_x", "pixels"), ("gaze_y", "pixels"), ("worn", "bool"),
             ("source_unix_seconds", "s")])
@@ -653,7 +699,7 @@ def neon_worker(session):
             stamp = local_clock()
             sink.write(frame.bgr_pixels, stamp, frame.timestamp_unix_seconds)
             if overlay_sink is not None:
-                with session.lock:
+                with session.preview_lock:
                     gaze_samples = list(session.series.get("Neon_Gaze", []))
                 h, w = frame.bgr_pixels.shape[:2]
                 overlay_sink.write(gaze_on_scene(frame.bgr_pixels, frame.timestamp_unix_seconds,
@@ -799,7 +845,7 @@ def simulation_worker(session):
     names = [f"GoPro_{i+1}" for i in range(session.args.gopro_count)] + ["Neon_Scene"]
     sinks = [GoProRecorder(session, name) if name.startswith("GoPro_") else VideoSink(session, name, 15)
              for name in names]
-    overlay_sink = VideoSink(session, "Neon_Scene_Gaze", 15) if session.args.record_gaze_overlay else None
+    overlay_sink = VideoSink(session, "Neon_Scene_Gaze", 15, preview=False) if session.args.record_gaze_overlay else None
     eeg = session.outlet("Cyton_EEG", "EEG", [(f"EEG{i+1}", "uV") for i in range(8)], 250)
     accel = session.outlet("Cyton_Accel", "Accelerometer", [(axis, "g") for axis in ("X", "Y", "Z")], 250)
     gaze = session.outlet("Neon_Gaze", "Gaze", [("gaze_x", "pixels"), ("gaze_y", "pixels"),
@@ -860,7 +906,7 @@ class SyncFlash:
         self.due = 0
 
     def start(self, _event=None):
-        if self.figure is not None:
+        if self.figure is not None or self.session.stop.is_set():
             return
         self.burst = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
         self.figure = self.plt.figure(figsize=(12, 8), facecolor="black")
@@ -868,8 +914,12 @@ class SyncFlash:
         self.figure.canvas.manager.full_screen_toggle()
         self.figure.canvas.mpl_connect("close_event", lambda _event: self.close("CANCELLED"))
         self.plt.show(block=False)
-        self.figure.canvas.draw()
-        self.figure.canvas.flush_events()
+        figure = self.figure
+        figure.canvas.draw()
+        figure.canvas.flush_events()
+        # GUI event dispatch can close the window or stop recording reentrantly.
+        if not self._still_open(figure):
+            return
         self.session.sync_flash_marker(self.burst, "BEGIN")
         self.phase = 0
         self.due = time.monotonic() + .4
@@ -881,132 +931,37 @@ class SyncFlash:
             self.close("END")
             return
         white = self.phase % 2 == 0
-        self.figure.set_facecolor("white" if white else "black")
-        self.figure.canvas.draw()
-        self.figure.canvas.flush_events()
+        figure = self.figure
+        figure.set_facecolor("white" if white else "black")
+        figure.canvas.draw()
+        figure.canvas.flush_events()
+        if not self._still_open(figure):
+            return
         self.session.sync_flash_marker(self.burst, f"{'ON' if white else 'OFF'}_{self.phase//2+1}")
         self.phase += 1
         self.due = time.monotonic() + (.2 if white else .3)
 
+    def _still_open(self, figure):
+        if self.session.stop.is_set():
+            self.close()
+        return self.figure is figure
+
     def close(self, phase="CANCELLED"):
         if self.figure is not None:
             figure, self.figure = self.figure, None
-            self.session.sync_flash_marker(self.burst, phase)
-            self.plt.close(figure)
+            try:
+                self.session.sync_flash_marker(self.burst, phase)
+            finally:
+                self.plt.close(figure)
 
 
 def run_view(session, deadline):
-    import matplotlib.pyplot as plt
-    from matplotlib.widgets import Button
-    names = [f"GoPro_{i+1}" for i in range(session.args.gopro_count)] + ["Neon_Scene"]
-    count = len(names) + 2
-    rows = math.ceil(count / 3)
-    fig = plt.figure(figsize=(16, 3.2 * rows))
-    grid = fig.add_gridspec(rows, 3)
-    axes = [fig.add_subplot(grid[i // 3, i % 3]) for i in range(count - 1)]
-    axes.append(fig.add_subplot(grid[(count - 1) // 3, (count - 1) % 3:]))
-    images = []
-    for name, ax in zip(names, axes):
-        images.append(ax.imshow(np.zeros((360, 640, 3), dtype=np.uint8)))
-        ax.set_title(name + " - waiting")
-        ax.axis("off")
-    gaze_ax, eeg_ax = axes[len(names):len(names)+2]
-    gaze_ax.set(title="Neon gaze (scene pixel coordinates)", xlabel="x (pixels)", ylabel="y (pixels)")
-    gaze_line, = gaze_ax.plot([], [], ".-", markersize=3, linewidth=.5)
-    eeg_ax.set(title="Cyton EEG (raw, offset for display)", xlabel="seconds before now", ylabel="channel offset")
-    eeg_lines = []
-    selection = {"key": None, "keys": []}
-    flash = SyncFlash(session)
-
-    def next_stream(_event=None):
-        keys = selection["keys"]
-        if keys:
-            index = keys.index(selection["key"]) if selection["key"] in keys else -1
-            selection["key"] = keys[(index + 1) % len(keys)]
-    for ax in axes[count:]:
-        ax.axis("off")
-    fig.subplots_adjust(bottom=.20, hspace=.4, wspace=.28)
-    buttons = []
-    for i, label in enumerate(["Baseline", "Stimulus On", "Stimulus Off", "Response", "Next LSL", "Stop"]):
-        ax = fig.add_axes([.08 + i*.145, .03, .13, .045])
-        button = Button(ax, label)
-        if label == "Next LSL":
-            button.on_clicked(next_stream)
-        else:
-            button.on_clicked(lambda _event, label=label: session.request_stop() if label == "Stop" else session.marker(label))
-        buttons.append(button)
-    for i, (label, action) in enumerate([("GoPros: START ALL", session.start_gopros),
-                                       ("GoPros: STOP ALL", session.stop_gopros),
-                                       ("SYNC FLASH", flash.start)]):
-        ax = fig.add_axes([.14+i*.25, .09, .23, .045])
-        button = Button(ax, label)
-        button.on_clicked(lambda _event, action=action: action())
-        buttons.append(button)
-    fig.canvas.mpl_connect("close_event", lambda _event: session.request_stop())
-    plt.show(block=False)
+    from live_view import LiveViewer
+    viewer = LiveViewer(session, SyncFlash(session), gaze_on_scene)
     try:
-        while not session.stop.is_set() and time.monotonic() < deadline and plt.fignum_exists(fig.number):
-            flash.tick()
-            frames, series, status, series_labels = session.snapshot()
-            now = local_clock()
-            for name, ax, artist in zip(names, axes, images):
-                if name in frames:
-                    stamp, bgr, source_unix, source_size = frames[name]
-                    if name == "Neon_Scene":
-                        bgr = gaze_on_scene(bgr, source_unix, source_size, series.get("Neon_Gaze", []))
-                    artist.set_data(bgr[..., ::-1])
-                    ax.set_xlim(0, bgr.shape[1])
-                    ax.set_ylim(bgr.shape[0], 0)
-                    ax.set_title(f"{name} | age {max(0, now-stamp):.1f}s")
-                else:
-                    ax.set_title(name + " | " + status.get(name, "waiting"), fontsize=9)
-            gaze = [v for t, v in series.get("Neon_Gaze", []) if now-t < 2 and v[2] and np.isfinite(v[:2]).all()]
-            if gaze:
-                data = np.asarray(gaze)
-                gaze_line.set_data(data[:,0], data[:,1])
-                gaze_ax.set_xlim(0, max(640, np.max(data[:,0])*1.1))
-                gaze_ax.set_ylim(max(480, np.max(data[:,1])*1.1), 0)
-            else:
-                gaze_line.set_data([], [])
-            selection["keys"] = sorted((key for key in series if key != "Neon_Gaze"),
-                                        key=lambda key: ("EEG" not in series_labels.get(key, key).upper(), key))
-            if selection["key"] not in selection["keys"]:
-                selection["key"] = next(iter(selection["keys"]), None)
-            selected = selection["key"]
-            title = series_labels.get(selected, "Waiting for LSL data")
-            eeg_ax.set_title(f"{title} | {len(selection['keys'])} numeric streams | Next LSL to switch", fontsize=9)
-            eeg_data = [(t,v) for t,v in series.get(selected, []) if now-t < session.args.window]
-            if eeg_data:
-                times = np.array([t for t,_ in eeg_data]) - now
-                data = np.array([v for _,v in eeg_data], dtype=float)
-                while len(eeg_lines) < data.shape[1]:
-                    eeg_lines.append(eeg_ax.plot([], [], linewidth=.6)[0])
-                centered = data - np.nanmedian(data, axis=0)
-                finite = np.abs(centered[np.isfinite(centered)])
-                spacing = max(1, np.percentile(finite, 95)*3) if len(finite) else 1
-                for ch, line in enumerate(eeg_lines):
-                    if ch < data.shape[1]:
-                        line.set_data(times, centered[:,ch] + ch*spacing)
-                    else:
-                        line.set_data([], [])
-                eeg_ax.set_xlim(-session.args.window, 0)
-                eeg_ax.set_ylim(-spacing, data.shape[1]*spacing)
-                eeg_ax.set_yticks(np.arange(data.shape[1])*spacing,
-                                  [f"Ch {i+1}" for i in range(data.shape[1])])
-            else:
-                for line in eeg_lines:
-                    line.set_data([], [])
-            with session.lock:
-                errors = len(session.errors)
-                active = session.gopro_clips[-1] if session.gopro_clips else None
-                gp_state = ("GoPros REC: " + active["title"] if active and active["stop_lsl"] is None
-                            else "GoPros: waiting for cameras" if session.gopro_auto_pending else "GoPros: preview only")
-            fig.suptitle(f"{'SIMULATION' if session.args.simulate else 'RECORDING'} | {session.path.name} | errors: {errors}\n{gp_state}", fontsize=10)
-            fig.canvas.draw_idle()
-            plt.pause(.08)
+        viewer.run(deadline)
     finally:
-        flash.close()
-        plt.close(fig)
+        viewer.close()
 
 
 def parse_args(argv=None):

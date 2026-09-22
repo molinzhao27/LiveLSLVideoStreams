@@ -7,6 +7,8 @@ from pathlib import Path
 import json
 import stat
 
+from session_lock import session_lock
+
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -41,21 +43,27 @@ def calibration_path(folder):
     return organized
 
 
+def _linked(path):
+    # Windows reparse points include junctions; compatible with Python 3.11.
+    return path.is_symlink() or (path.exists() and bool(
+        getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def organize_session(folder):
     """Move a completed flat session into raw/, preserving every file's bytes.
 
     Refuse collisions/links before moving anything, and roll back completed moves
     if a move fails. Existing manifests keep their original basename references.
     """
-    def linked(path):
-        # Windows reparse points include junctions; compatible with Python 3.11.
-        return path.is_symlink() or (path.exists() and bool(
-            getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
-
     supplied = Path(folder)
-    if linked(supplied):
+    if _linked(supplied):
         raise ValueError("Use a real session directory, not a filesystem link")
     root = supplied.resolve(strict=True)
+    with session_lock(root):
+        return _organize_session(root)
+
+
+def _organize_session(root):
     manifest = root / "session.json"
     if not manifest.exists() and (root / "raw" / "session.json").is_file():
         return []
@@ -63,13 +71,14 @@ def organize_session(folder):
     if not data.get("finished"):
         raise ValueError(f"Stop recording before organizing {root.name}")
     for directory in (root / "raw", root / "sync_diagnostics"):
-        if linked(directory):
+        if _linked(directory):
             raise ValueError(f"Refusing linked directory: {directory}")
     moves = []
     for source in root.iterdir():
-        if linked(source):
+        if _linked(source):
             raise ValueError(f"Refusing linked file/directory: {source}")
-        if not source.is_file() or source.name.startswith(("combined", "sync_streams")):
+        if (not source.is_file() or source.name == ".session.lock"
+                or source.name.startswith(("combined", "sync_streams"))):
             continue
         destination = root / ("sync_diagnostics" if source.name == "sync_calibration.json" else "raw") / source.name
         if destination.exists():

@@ -9,9 +9,11 @@ import csv
 import json
 import math
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from session_layout import manifest_path, raw_file, session_root
+from session_lock import locked_session
 from video_sync import corrected_timestamps, read_frame_times
 
 import cv2
@@ -104,6 +106,7 @@ def draw_tile(canvas, rectangle, label, frame, age=0):
     cv2.putText(tile, text, (6, header-6), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255,255,255), 1, cv2.LINE_AA)
 
 
+@locked_session
 def combine_session(folder, fps=30, width=1920, height=1080, require_calibration=False,
                     include_lsl=True, lsl_window=4.):
     """One full-session mosaic with a CSV tracing every tile to its source frame."""
@@ -191,28 +194,35 @@ def combine_session(folder, fps=30, width=1920, height=1080, require_calibration
                     if i % progress_step == 0:
                         print(f"Combined video: {100*i/frame_count:.0f}% ({len(feeds)} tiles)", flush=True)
         finally:
-            if writer is not None:
-                writer.release()
-            for clip in all_clips:
-                clip.close()
-        # Publish only finalized files. Windows rename refuses existing exports.
+            # Attempt every decoder cleanup even if encoder finalization fails.
+            with ExitStack() as cleanup:
+                for clip in all_clips:
+                    cleanup.callback(clip.close)
+                if writer is not None:
+                    cleanup.callback(writer.release)
+        result = {"file": output.name, "frame_times": sidecar.name, "frames": frame_count,
+                  "fps": fps, "width": width, "height": height, "rows": rows, "columns": columns,
+                  "feeds": feeds, "start_lsl": start, "stop_lsl": end,
+                  "timing": "See per-video calibration; hold within clips, blank outside recorded intervals",
+                  "calibration": [c.calibration for c in all_clips],
+                  "uncalibrated_videos": missing_calibration,
+                  "lsl_panel": panel.report() if panel else None}
+        manifest.setdefault("combined_videos", []).append(result)
+        temporary_manifest = Path(folder) / "session.json"
+        temporary_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        # Stage all three files before publishing. The session lock protects
+        # filename allocation and the manifest read/modify/write operation.
         temporary_csv.rename(sidecar)
         try:
             temporary_video.rename(output)
+            try:
+                temporary_manifest.replace(manifest_file)
+            except BaseException:
+                output.unlink()
+                raise
         except BaseException:
             sidecar.unlink()
             raise
-    result = {"file": output.name, "frame_times": sidecar.name, "frames": frame_count,
-              "fps": fps, "width": width, "height": height, "rows": rows, "columns": columns,
-              "feeds": feeds, "start_lsl": start, "stop_lsl": end,
-              "timing": "See per-video calibration; hold within clips, blank outside recorded intervals",
-              "calibration": [c.calibration for c in all_clips],
-              "uncalibrated_videos": missing_calibration,
-              "lsl_panel": panel.report() if panel else None}
-    manifest.setdefault("combined_videos", []).append(result)
-    temporary = manifest_file.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    temporary.replace(manifest_file)
     print(f"Saved combined video: {output}", flush=True)
     return result
 

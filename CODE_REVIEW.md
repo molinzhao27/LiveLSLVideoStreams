@@ -7,8 +7,8 @@ documentation, concentrating on data loss, frame correspondence, shutdown,
 export recovery, and misleading success or accuracy reports.
 
 The original 59 tests passed. Added failure cases exposed defects that the
-original suite did not cover. The completed suite has **76 passing tests**,
-including **17 new regression tests**. No new dependencies or acquisition
+original suite did not cover. The completed suite has **97 passing tests**,
+including **38 new regression tests**. No new dependencies or acquisition
 features were added.
 
 | Priority | Finding and trigger | Fix and evidence |
@@ -24,6 +24,11 @@ features were added.
 | P2 | **Manual calibration changes retained obsolete accuracy claims.** Appending an anchor kept the automatic constant-offset model and the old held-out-flash/cross-camera validation. Contradictory anchors could poison the calibration file. | Manual edits select the documented piecewise model, invalidate affected accuracy claims, and validate anchor ordering before replacing the file. Tests verify the changed mapping and preservation of the old file when a new match is invalid. |
 | P2 | **Repeated decode failures could evade the GoPro stall check.** A successful packet/frame grab followed by failed retrieval did not check the time since the last decoded frame. | Check both failure paths against the last successful decode and pause between failed attempts. Tests reproduce the retrieval-only stall. The standalone utility now also binds its decoder immediately instead of consuming startup headers in a UDP probe first. |
 | P2 | **GoPro status storage errors were treated as network hiccups.** The camera poll caught exceptions from XDF/LSL publication as though they came from the HTTP request. | Keep publication outside the recoverable network-error handler. A disk-full regression verifies propagation to the worker error handler. |
+| P1 | **Shutdown was not safely repeatable.** Repeated close calls wrote to a closed XDF; an initial idempotence guard then prevented retrying a failed manifest save. Startup/header failures could leak the new file. | Separate source finalization, export attempts, and final manifest persistence. Regression tests retry failures before and after exports, verify exactly one stop marker, and verify file closure after startup failures. XDF footer errors set `xdf_finalized: false`, remain in the error list, and suppress automatic exports. |
+| P1 | **Concurrent export processes could overwrite each other's files or manifest changes.** Filename checks and renames were uncoordinated, especially on POSIX where rename replaces an existing destination. | Shared per-session OS locks guard exports, calibration edits, and organization, with same-thread nesting for automatic workflows. Tests cover conflicting threads and real processes, raw/root path aliases, exception/process cleanup, and preservation of the lock inode during organization. |
+| P2 | **Composite publication and cleanup were incomplete on failure.** Manifest write errors left an unregistered MP4/CSV; an encoder release error skipped decoder cleanup. | Stage the updated manifest with both media files and roll back reported publication failures. Attempt every decoder close even if encoder finalization fails. Tests preserve previous exports byte-for-byte and successfully retry after write/replace failures. |
+| P2 | **Viewer work scaled with hidden streams and repeated redraws.** Every refresh copied all histories, held the XDF lock, rebuilt axes, and added a fixed sleep after rendering. GoPro previews were resized twice during recording. | Separate preview locking, copy only displayed histories, reuse artists/backgrounds, bound trace vertices, and schedule refreshes against elapsed time. GoPro frames are resized once; unused overlay previews are omitted. Recording/XDF paths retain all their samples and source frames. |
+| P2 | **Display edge cases were misleading or fragile.** Changed camera aspect ratios retained the old image extent; failed cameras could keep an apparently normal last image; invalid data could trigger plotting warnings; closing a flash during GUI event dispatch could record a phase that never completed. | Update image extents with geometry, retain frame-age/error messages, handle invalid/stale samples, and guard flash phase publication after event dispatch. Tests cover stream switching, cached/full-draw paths, resize, image saving at another DPI, and cancelled flash markers. |
 
 The changes use the existing architecture: shared CSV validation, explicit
 resource cleanup, and temporary files for export recovery. Two unused local
@@ -33,7 +38,8 @@ export retry behavior, and manual calibration invalidation.
 ## Verification
 
 Test environment: macOS, Python 3.13.5 in the repository's `.venv`, dependencies
-installed from `requirements-session.txt`.
+installed from `requirements-session.txt`; Apple M5 Pro, 48 GiB RAM,
+Matplotlib 3.11.2, NumPy 2.5.3, OpenCV 5.0.0.
 
 ```sh
 .venv/bin/python -m unittest discover -s scripts/tests -t scripts -v
@@ -42,7 +48,7 @@ uvx ruff check scripts --select F,E9
 git diff --check
 ```
 
-All 76 tests pass. Static checks, byte compilation, and whitespace checks pass.
+All 97 tests pass. Static checks, byte compilation, and whitespace checks pass.
 The suite includes real local LSL streams, actual MP4 encoding/decoding, XDF
 readback, synthetic flash calibration, and preservation of non-video XDF chunks.
 
@@ -60,6 +66,45 @@ each, a 63-frame combined video, 14 XDF streams, and the EEG/accelerometer/gaze
 panel. The generated session is under `recordings/review-smoke/` and is ignored
 by Git.
 
+The follow-up native-window smoke test used `MPLBACKEND=MacOSX`, `--simulate
+--view --duration 3 --record-gaze-overlay --sync-gopro-videos`. Independent
+readback verified all six original MP4s against CSV and XDF frame clocks (37
+frames per GoPro and 38 per Neon video), four 87-frame aligned copies, an
+87-frame combined video, and 14 finalized XDF streams. The combined panel
+contained EEG, accelerometer, and gaze with no warnings. Session errors were
+empty. Outputs and `verification.json` are under `recordings/viewer-review-smoke/`.
+
+## Live viewer measurements
+
+The repeatable benchmark supplies five 640x360 camera previews at about 30 Hz,
+twelve numeric streams with eight channels at 250 Hz, and ten seconds of history.
+Each run lasts six seconds and excludes the first two updates for warmup. It
+measures the actual viewer loop with synthetic inputs, not hardware transport
+latency. Source acquisition and MP4 encoding are separately covered by the native
+recording smoke test above.
+
+| Backend | Before: updates/s | After: updates/s | Before: p95 update interval | After: p95 update interval |
+| --- | ---: | ---: | ---: | ---: |
+| Agg, synchronous rendering | 5.49 | 10.98 | 186.0 ms | 94.7 ms |
+| MacOSX, native window | 11.75 | 12.44 | 86.1 ms | 80.9 ms |
+
+Agg median render/update work fell from 65.8 ms to 35.0 ms. Native work timings
+are not directly comparable because the old loop deferred drawing into its event
+loop; the table compares full update intervals instead. The native displayed
+buffer was also inspected for layout, trace, image, gaze, and status rendering.
+
+```sh
+LSLAPICFG=scripts/tests/lsl_api.cfg .venv/bin/python scripts/benchmark_viewer.py \
+  --backend Agg --seconds 6 --output recordings/viewer-after-agg.json
+LSLAPICFG=scripts/tests/lsl_api.cfg .venv/bin/python scripts/benchmark_viewer.py \
+  --backend MacOSX --seconds 6 --snapshot recordings/viewer-native-buffer.png \
+  --output recordings/viewer-final-native.json
+```
+
+The baseline used the viewer at commit `40aa7cb`. Measurements are local results,
+not a guaranteed refresh rate on other machines. JSON results and the rendered
+buffer image are ignored recording artifacts; the benchmark itself is tracked.
+
 ## Limits
 
 Actual GoPros, Neon glasses/Companion, Cyton hardware, and the Windows launchers
@@ -68,7 +113,6 @@ to validate firmware behavior, USB/network interruptions, and display timing.
 An encoder that silently fails after opening, or a native device call that never
 returns, cannot be fully characterized with these tests.
 
-Run exports serially for a given session. The existing filename allocation and
-manifest update logic is not coordinated across separate processes; simultaneous
-export commands can still race. The recovery tests cover sequential retries and
-reported failures, not power loss or concurrent publication.
+Concurrent commands from this project now coordinate per session. External tools
+that ignore the lock, network filesystems with different locking semantics, power
+loss during multi-file publication, and the Windows lock branch were not tested.

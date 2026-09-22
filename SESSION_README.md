@@ -15,8 +15,8 @@ python scripts/record_session.py --view
 
 This is the single entry point for acquisition, LSL publication, recording and
 preview. Keep `gopro_control.py`, `gopro_lsl.py`, `xdf_writer.py`,
-`combine_videos.py`, `calibrate_sync.py`, `sync_xdf.py`, `video_sync.py`, and
-`lsl_video_panel.py` beside it.
+`combine_videos.py`, `calibrate_sync.py`, `sync_xdf.py`, `video_sync.py`,
+`lsl_video_panel.py`, `live_view.py`, `session_layout.py`, and `session_lock.py` beside it.
 The original scripts still work independently. Do not run their GoPro capture
 or control functions concurrently with this program.
 
@@ -301,6 +301,20 @@ names/types/channel metadata are retained in the XDF. Numeric acquisition rates
 remain independent of the preview refresh rate. The selected stream's plot shows
 every channel, centered and vertically offset for display; recordings retain original values.
 
+The live viewer targets one update every 80 ms, showing the latest available
+camera frames. It caches the layout, copies only the selected signal and gaze
+histories, and limits plotted EEG vertices while retaining peaks and missing-data
+gaps. Slow rendering does not build a queue of old preview frames. Display buffers
+use a separate lock from recording writes. Native backends without blitting use
+a full-draw fallback. Actual refresh rate depends on the computer and backend.
+The dependency file requires Matplotlib 3.7 or newer for the viewer controls.
+
+To measure the viewer without connecting devices, run
+`python scripts/benchmark_viewer.py --backend Agg --seconds 6`.
+On macOS, use `--backend MacOSX` to include the native window and event loop;
+on Windows, use an installed GUI backend such as `TkAgg`. The benchmark supplies
+five camera previews and twelve eight-channel numeric streams at 250 Hz.
+
 ## Saved files and timing
 
 Each run creates a unique timestamped folder under `recordings/`. Source files
@@ -358,7 +372,7 @@ epoch; it does not repair such timestamps in the saved XDF.
 An unavailable/stalled device is reported while the other devices continue.
 Check console messages, preview frame ages and `raw/session.json` for missing data.
 Worker failures produce a nonzero exit status. Stop normally and wait for
-"Saved session" so MP4s and XDF footers are finalized; force-killing the process
+"Saved session" and check for errors; force-killing the process
 can leave unfinished videos. Each encoder runs in its device worker; if the PC
 cannot encode all cameras fast enough, lower camera resolution or use a faster
 PC. Preview images alone are resized; saved frames retain received resolution.
@@ -366,6 +380,20 @@ On a normal stop, external LSL inlets drain the samples already queued when each
 consumer observes the stop request. Samples still in transit are outside this
 shutdown snapshot. Calibration and export reject CSVs with missing, reordered,
 or duplicate frame indices, mismatched recorded counts, or invalid frame times.
+
+`finished` in the manifest means acquisition ended. `xdf_finalized: false` means
+XDF footer/flush completion failed; the error is retained and automatic exports
+are skipped. Repeated shutdown calls can retry a failed manifest save without
+duplicating stop markers or exports. Long shutdowns print which worker still
+owns recording resources; a native call that never returns still requires device
+or driver investigation.
+
+Exports, calibration edits, and session organization share an OS lock per session.
+A conflicting command exits with "Session is busy"; retry after the active command
+finishes. The small `.session.lock` file remains in place, but its lock is released
+on normal exit or process termination. Combined MP4, CSV, and manifest changes are
+staged together, with rollback on reported publication errors. This does not make
+multi-file publication immune to a power loss.
 
 GoPro decoding starts immediately after the webcam command to reduce lost startup
 headers. H.264 messages such as `non-existing PPS`, `decode_slice_header error`,

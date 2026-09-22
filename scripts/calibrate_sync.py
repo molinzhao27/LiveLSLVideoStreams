@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
+from session_lock import locked_session
 from video_sync import read_frame_times
 
 import cv2
@@ -151,6 +152,7 @@ def auto_screen_roi(capture, selected, times, references, reference_off, fps, ma
     return left, top, right-left, bottom-top
 
 
+@locked_session
 def calibrate_session(folder, max_delay=10, rois=None, automatic=False):
     root = session_root(folder)
     manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))

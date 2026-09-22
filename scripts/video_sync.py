@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
+from session_lock import locked_session
 
 import numpy as np
 
@@ -119,6 +120,7 @@ def corrected_timestamps(folder, filename, timestamps):
     return corrected, report
 
 
+@locked_session
 def add_anchor(folder, filename, frame_index, burst, phase):
     root = session_root(folder)
     manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))
