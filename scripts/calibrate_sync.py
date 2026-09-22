@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
+from video_sync import read_frame_times
 
 import cv2
 import numpy as np
@@ -186,9 +187,7 @@ def calibrate_session(folder, max_delay=10, rois=None, automatic=False):
         reference_times = [r["lsl_timestamp"] for r in refs]
         off_events = {r["phase"]: r["lsl_timestamp"] for r in manifest.get("sync_flashes", []) if r["burst"] == burst}
         reference_off = [off_events[f"OFF_{i}"] for i in range(1, 4)] if all(f"OFF_{i}" in off_events for i in range(1, 4)) else None
-        with (raw_file(root, video["frame_times"])).open(newline="") as file:
-            frame_rows = list(csv.DictReader(file))
-        times = np.array([float(row["lsl_timestamp"]) for row in frame_rows])
+        times, frame_rows = read_frame_times(raw_file(root, video["frame_times"]), video.get("frames"))
         clock_times = times
         clock_info = {"clock": "lsl_arrival"}
         if video["name"] == "Neon_Scene":

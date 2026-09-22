@@ -11,11 +11,45 @@ import numpy as np
 from calibrate_sync import auto_screen_roi, calibrate_session, detect_flash_matches
 from combine_videos import combine_session
 from sync_xdf import export_synced_xdf
-from video_sync import corrected_timestamps
+from video_sync import add_anchor, corrected_timestamps
 from xdf_writer import XdfWriter
 
 
 class VideoSyncTests(unittest.TestCase):
+    def test_manual_anchor_invalidates_automatic_accuracy_claims(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "camera.frames.csv").write_text("frame_index,lsl_timestamp\n0,10\n1,11\n2,12\n")
+            manifest = {"finished": "test", "videos": [{"file": "camera.mp4", "frame_times": "camera.frames.csv", "frames": 3}],
+                        "sync_flashes": [{"burst": "later", "phase": "ON_1", "lsl_timestamp": 13}]}
+            (root / "session.json").write_text(json.dumps(manifest))
+            entry = {"model": "constant", "anchors": [{"frame_index": 0, "reference_lsl": 10},
+                     {"frame_index": 1, "reference_lsl": 11}], "validation": {"residual_ms": 0}}
+            calibration = {"videos": {"camera.mp4": entry}, "validation": {"third_flash_cross_camera_spread_ms": 0}}
+            (root / "sync_calibration.json").write_text(json.dumps(calibration))
+            path = add_anchor(root, "camera.mp4", 2, "later", "ON_1")
+            updated = json.loads(path.read_text())
+            self.assertNotIn("validation", updated)
+            self.assertNotIn("validation", updated["videos"]["camera.mp4"])
+            self.assertEqual(updated["videos"]["camera.mp4"]["model"], "piecewise")
+            stamps, _ = corrected_timestamps(root, "camera.mp4", [10, 11, 12])
+            np.testing.assert_allclose(stamps, [10, 11, 13])
+
+    def test_invalid_manual_anchor_does_not_modify_calibration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "camera.frames.csv").write_text("frame_index,lsl_timestamp\n0,10\n1,11\n2,12\n")
+            (root / "session.json").write_text(json.dumps({"finished": "test", "videos": [
+                {"file": "camera.mp4", "frame_times": "camera.frames.csv", "frames": 3}],
+                "sync_flashes": [{"burst": "bad", "phase": "ON_1", "lsl_timestamp": 9}]}))
+            path = root / "sync_calibration.json"
+            path.write_text(json.dumps({"videos": {"camera.mp4": {"anchors": [
+                {"frame_index": 0, "reference_lsl": 10}]}}}))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "increasing"):
+                add_anchor(root, "camera.mp4", 2, "bad", "ON_1")
+            self.assertEqual(path.read_bytes(), original)
+
     def test_interpolated_flash_edges_recover_fractional_frame_delay(self):
         clock = np.arange(150)/30
         refs = np.array([1.01, 1.54, 2.07])

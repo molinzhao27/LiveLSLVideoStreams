@@ -30,9 +30,11 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import math
 import socket
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -145,7 +147,7 @@ class WebcamPublisher(threading.Thread):
         resolution: int | None,
         stall_timeout: float = 10.0,
     ):
-        super().__init__(daemon=True)
+        super().__init__(daemon=False)
         self.camera = camera
         self.port = port
         self.stop_event = stop_event
@@ -165,74 +167,37 @@ class WebcamPublisher(threading.Thread):
     def run(self) -> None:
         import cv2
 
+        capture = writer = None
         try:
             started = self.camera.webcam_start_auto(port=self.port, resolution=self.resolution)
             # The camera may have ignored our port request and used its default.
             self.port = started["port"]
-        except Exception as exc:
-            self.error = f"could not start webcam mode: {exc}"
-            return
-
-        # Give the camera a moment to begin transmitting before opening the socket.
-        time.sleep(2.0)
-        try:
-            state = self.camera.webcam_status()
-            if state.get("error"):
-                self.error = f"camera reports webcam error {state['error']} (status {state.get('status')})"
-                self._cleanup(None)
+            if self.stop_event.is_set():
                 return
-        except Exception:
-            pass
-
-        bind_ip = self.camera.host_ip or "0.0.0.0"
-        packets, total_bytes = udp_probe(self.port, seconds=3.0, bind_ip=bind_ip)
-        if packets == 0:
-            self.error = (
-                f"no UDP packets on {bind_ip}:{self.port}; allow python.exe through "
-                "Windows Firewall (inbound UDP, Private+Public) or check webcam status"
-            )
-            self._cleanup(None)
-            return
-
-        # overrun_nonfatal keeps FFmpeg alive through dropped datagrams; the
-        # large fifo absorbs bursts that would otherwise abort the read.
-        url = f"udp://@{bind_ip}:{self.port}?overrun_nonfatal=1&fifo_size=50000000&timeout=5000000"
-        capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
-        if not capture.isOpened():
-            self.error = (
-                f"{packets} packets ({total_bytes} bytes) arrived but OpenCV could not "
-                f"open the stream; is this OpenCV built with FFmpeg?"
-            )
-            self._cleanup(None)
-            return
-
-        writer = None
-        try:
+            # Bind immediately: probing this UDP port first consumes startup
+            # headers needed by the decoder. Keep probes in diagnosis only.
+            bind_ip = self.camera.host_ip or "0.0.0.0"
+            url = f"udp://@{bind_ip}:{self.port}?overrun_nonfatal=1&fifo_size=1000000&timeout=3000000"
+            capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000])
+            if not capture.isOpened():
+                raise RuntimeError(f"No decodable video at {bind_ip}:{self.port}; check USB and inbound UDP firewall rules")
             last_frame_at = time.monotonic()
+            shape = None
             while not self.stop_event.is_set():
                 # grab() returns as soon as the frame lands; stamp before the
                 # slower retrieve() so the timestamp tracks arrival, not decode.
-                if not capture.grab():
-                    # Bail out instead of spinning silently on a dead stream.
-                    if time.monotonic() - last_frame_at > self.stall_timeout:
-                        self.error = (
-                            f"no decodable frame for {self.stall_timeout:g}s after "
-                            f"{self.n_frames} frames"
-                        )
-                        break
-                    time.sleep(0.005)
-                    continue
-                last_frame_at = time.monotonic()
+                grabbed = capture.grab()
                 stamp = local_clock()
-                ok, frame = capture.retrieve()
+                ok, frame = capture.retrieve() if grabbed else (False, None)
                 if not ok:
+                    if time.monotonic() - last_frame_at > self.stall_timeout:
+                        raise RuntimeError(f"No decodable frame for {self.stall_timeout:g}s after {self.n_frames} frames")
+                    self.stop_event.wait(.01)
                     continue
-
-                self.outlet.push_sample([float(self.n_frames)], stamp)
-                self.n_frames += 1
-
                 if self.record_path is not None:
                     if writer is None:
+                        shape = frame.shape
                         height, width = frame.shape[:2]
                         writer = cv2.VideoWriter(
                             str(self.record_path),
@@ -240,18 +205,27 @@ class WebcamPublisher(threading.Thread):
                             30.0,
                             (width, height),
                         )
+                        if not writer.isOpened():
+                            raise RuntimeError(f"Could not open MP4 writer: {self.record_path}")
+                    if frame.shape != shape:
+                        raise RuntimeError("Video resolution changed during recording")
                     writer.write(frame)
+                self.outlet.push_sample([float(self.n_frames)], stamp)
+                self.n_frames += 1
+                last_frame_at = time.monotonic()
+        except Exception as exc:
+            self.error = str(exc)
         finally:
-            capture.release()
-            self._cleanup(writer)
-
-    def _cleanup(self, writer) -> None:
-        if writer is not None:
-            writer.release()
-        try:
-            self.camera.webcam_stop()
-        except Exception:
-            pass
+            try:
+                with ExitStack() as cleanup:
+                    cleanup.callback(self.camera.webcam_stop)
+                    if writer is not None:
+                        cleanup.callback(writer.release)
+                    if capture is not None:
+                        cleanup.callback(capture.release)
+            except Exception as exc:
+                detail = f"cleanup failed: {exc}"
+                self.error = f"{self.error}; {detail}" if self.error else detail
 
 
 def diagnose_webcam(
@@ -362,6 +336,12 @@ def main(argv: list[str] | None = None) -> int:
         "(last resort: this also silences the HTTP API until a power cycle)",
     )
     args = parser.parse_args(argv)
+    if not math.isfinite(args.status_hz) or args.status_hz <= 0:
+        parser.error("--status-hz must be positive and finite")
+    if not 1 <= args.base_port <= 65535:
+        parser.error("--base-port must be in 1..65535")
+    if args.record_video and not args.webcam:
+        parser.error("--record-video requires --webcam")
 
     print("Looking for USB cameras...")
     cameras = discover_usb_cameras()
@@ -369,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         print("No USB cameras found. Run 'python scripts/gopro_control.py' to diagnose.")
         return 1
     print(f"Found {len(cameras)}: " + ", ".join(c.label for c in cameras))
+    if args.base_port + len(cameras) - 1 > 65535:
+        parser.error("Not enough UDP ports for the discovered cameras")
 
     if args.diagnose_webcam:
         return diagnose_webcam(
@@ -377,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
 
     stop_event = threading.Event()
     workers: list[threading.Thread] = []
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
 
     if args.status:
         for camera in cameras:
@@ -419,8 +401,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         stop_event.set()
         for worker in workers:
-            worker.join(timeout=5.0)
-    return 0
+            worker.join()
+    failed = [worker for worker in workers if isinstance(worker, WebcamPublisher) and worker.error]
+    for worker in failed:
+        print(f"{worker.camera.label}: {worker.error}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

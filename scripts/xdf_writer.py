@@ -96,7 +96,7 @@ class XdfWriter:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._f = self.path.open("wb")
+        self._f = self.path.open("xb")
         self._streams: dict[int, _StreamState] = {}
         self._next_id = 1
         self._closed = False
@@ -256,7 +256,10 @@ def _self_test() -> int:
         [np.sin(2 * np.pi * 10 * (stamps - t0)), np.arange(n), np.ones(n)]
     ).astype(np.float32)
 
-    path = Path(tempfile.gettempdir()) / "xdf_writer_selftest.xdf"
+    # Each self-test owns its output; XdfWriter refuses to replace recordings.
+    with tempfile.NamedTemporaryFile(prefix="xdf_writer_selftest_", suffix=".xdf", delete=False) as file:
+        path = Path(file.name)
+    path.unlink()
     with XdfWriter(path) as w:
         sid = w.add_stream(numeric_xml, 1, 3)
         mid = w.add_stream(marker_xml, 3, 1)

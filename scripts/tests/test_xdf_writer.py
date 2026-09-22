@@ -10,6 +10,14 @@ from xdf_writer import XdfWriter
 
 
 class XdfWriterTests(unittest.TestCase):
+    def test_existing_recording_is_never_truncated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "streams.xdf"
+            path.write_bytes(b"previous recording")
+            with self.assertRaises(FileExistsError):
+                XdfWriter(path)
+            self.assertEqual(path.read_bytes(), b"previous recording")
+
     def test_invalid_dimensions_are_rejected_without_changing_recording(self):
         for fmt in ("string", "double64"):
             with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as folder:

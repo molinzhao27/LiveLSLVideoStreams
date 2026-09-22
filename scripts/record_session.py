@@ -14,10 +14,12 @@ import math
 import queue
 import re
 import signal
+import tempfile
 import threading
 import time
 import traceback
 from collections import deque
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -374,14 +376,18 @@ class VideoSink:
         self.session.preview_frame(self.preview_name, frame, stamp, source_unix)
 
     def close(self):
-        if self.writer is not None:
-            self.writer.release()
-        if self.file is not None:
-            self.file.close()
-        with self.session.lock:
-            for video in self.session.manifest["videos"]:
-                if video["name"] == self.name:
-                    video["frames"] = self.count
+        try:
+            if self.writer is not None:
+                self.writer.release()
+        finally:
+            try:
+                if self.file is not None:
+                    self.file.close()
+            finally:
+                with self.session.lock:
+                    for video in self.session.manifest["videos"]:
+                        if video["name"] == self.name:
+                            video["frames"] = self.count
 
 
 class GoProRecorder:
@@ -430,53 +436,63 @@ class GoProRecorder:
 def align_gopro_video(path, frame_times, start, stop, fps):
     """Make an equal-duration playback copy; disclose every held/blank frame."""
     import cv2
-    with frame_times.open(newline="") as file:
-        stamps = [float(row["lsl_timestamp"]) for row in csv.DictReader(file)]
-    if not stamps or stop is None or stop <= start or any(b < a for a, b in zip(stamps, stamps[1:])):
-        raise ValueError("Cannot align missing/nonmonotonic frame timestamps or an open clip")
-    from video_sync import corrected_timestamps
+    from video_sync import corrected_timestamps, read_frame_times
+    if (stop is None or not all(math.isfinite(v) for v in (start, stop, fps))
+            or stop <= start or fps <= 0):
+        raise ValueError("Alignment requires finite clip boundaries and a positive finite frame rate")
+    stamps, _ = read_frame_times(frame_times)
     stamps, calibration = corrected_timestamps(path.parent, path.name, stamps)
     output = path.with_name(path.stem + "_aligned.mp4")
+    suffix = 1
+    while output.exists() or output.with_suffix(".frames.csv").exists():
+        suffix += 1
+        output = path.with_name(f"{path.stem}_aligned_{suffix}.mp4")
     csv_path = output.with_suffix(".frames.csv")
-    capture = cv2.VideoCapture(str(path))
-    writer = None
     count = math.ceil((stop-start) * fps)
     held = blank = 0
-    try:
-        ok, upcoming = capture.read()
-        if not ok:
-            raise RuntimeError(f"Cannot decode {path.name}")
-        height, width = upcoming.shape[:2]
-        current = np.zeros_like(upcoming)
-        writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
-        if not writer.isOpened():
-            raise RuntimeError(f"Cannot write {output.name}")
-        index, source_index, previous_index = 0, -1, -2
-        with csv_path.open("w", newline="", encoding="utf-8") as file:
-            rows = csv.writer(file)
-            rows.writerow(["frame_index", "lsl_timestamp", "source_frame_index", "source_lsl_timestamp", "held_frame"])
-            for i in range(count):
-                stamp = start + i/fps
-                while index < len(stamps) and stamps[index] <= stamp:
-                    if upcoming is None:
-                        raise RuntimeError("Source video has fewer frames than its timestamp CSV")
-                    current = upcoming
-                    source_index = index
-                    index += 1
-                    ok, upcoming = capture.read()
-                    if not ok:
-                        upcoming = None
-                repeated = source_index >= 0 and source_index == previous_index
-                held += int(repeated)
-                blank += int(source_index < 0)
-                writer.write(current)
-                rows.writerow([i, f"{stamp:.9f}", source_index,
-                               stamps[source_index] if source_index >= 0 else "", int(repeated)])
-                previous_index = source_index
-    finally:
-        capture.release()
-        if writer is not None:
-            writer.release()
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".aligned_") as folder:
+        temporary_video = Path(folder) / output.name
+        temporary_csv = Path(folder) / csv_path.name
+        with ExitStack() as cleanup:
+            capture = cv2.VideoCapture(str(path))
+            cleanup.callback(capture.release)
+            ok, upcoming = capture.read()
+            if not ok:
+                raise RuntimeError(f"Cannot decode {path.name}")
+            height, width = upcoming.shape[:2]
+            current = np.zeros_like(upcoming)
+            writer = cv2.VideoWriter(str(temporary_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            cleanup.callback(writer.release)
+            if not writer.isOpened():
+                raise RuntimeError(f"Cannot write {output.name}")
+            index, source_index, previous_index = 0, -1, -2
+            with temporary_csv.open("w", newline="", encoding="utf-8") as file:
+                rows = csv.writer(file)
+                rows.writerow(["frame_index", "lsl_timestamp", "source_frame_index", "source_lsl_timestamp", "held_frame"])
+                for i in range(count):
+                    stamp = start + i/fps
+                    while index < len(stamps) and stamps[index] <= stamp:
+                        if upcoming is None:
+                            raise RuntimeError("Source video has fewer frames than its timestamp CSV")
+                        current = upcoming
+                        source_index = index
+                        index += 1
+                        ok, upcoming = capture.read()
+                        if not ok:
+                            upcoming = None
+                    repeated = source_index >= 0 and source_index == previous_index
+                    held += int(repeated)
+                    blank += int(source_index < 0)
+                    writer.write(current)
+                    rows.writerow([i, f"{stamp:.9f}", source_index,
+                                   stamps[source_index] if source_index >= 0 else "", int(repeated)])
+                    previous_index = source_index
+        temporary_csv.rename(csv_path)
+        try:
+            temporary_video.rename(output)
+        except BaseException:
+            csv_path.unlink()
+            raise
     return {"file": output.name, "frame_times": csv_path.name, "source": path.name,
             "frames": count, "fps": fps, "held_frames": held, "blank_frames": blank,
             "start_lsl": start, "stop_lsl": stop, "calibration": calibration}
@@ -497,10 +513,19 @@ def gopro_worker(session, camera, index):
             try:
                 state = status_camera.raw_status()
                 values = [float(state.get(str(sid), float("nan"))) for sid, _, _ in STATUS_CHANNELS]
-                session.push(status_stream, [values], [stamp])
             except Exception as exc:
                 session.set_status(name + " status", str(exc))
+            else:
+                # Storage failures must reach the worker guard, not masquerade
+                # as a recoverable camera/network failure.
+                session.push(status_stream, [values], [stamp])
             session.stop.wait(.5)
+
+    def stop_camera():
+        try:
+            camera.webcam_stop()
+        except Exception as exc:
+            session.fail(name + " stop", exc)
 
     try:
         session.set_status(name, f"Starting {camera.label}")
@@ -536,14 +561,17 @@ def gopro_worker(session, camera, index):
                 sink.write(frame, stamp)
                 last = time.monotonic()
                 session.set_status(name, "Recording" if sink.sink is not None else "Live preview")
+            else:
+                session.set_status(name, "Waiting for a decoded frame")
+                if time.monotonic() - last > session.args.stall_timeout:
+                    raise RuntimeError("Video stalled; saved frames retained")
+                session.stop.wait(.01)
     finally:
-        if capture is not None:
-            capture.release()
-        sink.close()
-        try:
-            camera.webcam_stop()
-        except Exception as exc:
-            session.fail(name + " stop", exc)
+        with ExitStack() as cleanup:
+            cleanup.callback(stop_camera)
+            cleanup.callback(sink.close)
+            if capture is not None:
+                cleanup.callback(capture.release)
 
 
 def neon_worker(session):
@@ -554,13 +582,7 @@ def neon_worker(session):
     if session.stop.is_set():
         device.close()
         return
-    sink = VideoSink(session, "Neon_Scene", args.neon_fps)
-    overlay_sink = (VideoSink(session, "Neon_Scene_Gaze", args.neon_fps,
-                              {"gaze_overlay": "nearest received gaze within 100 ms on phone clock"})
-                    if args.record_gaze_overlay else None)
-    gaze_stream = session.outlet("Neon_Gaze", "Gaze", [
-        ("gaze_x", "pixels"), ("gaze_y", "pixels"), ("worn", "bool"),
-        ("source_unix_seconds", "s")])
+    sink = overlay_sink = None
     children = []
     local_stop = threading.Event()
     recording_id = None
@@ -592,6 +614,13 @@ def neon_worker(session):
                 session.set_status("Neon events", str(exc))
 
     try:
+        sink = VideoSink(session, "Neon_Scene", args.neon_fps)
+        if args.record_gaze_overlay:
+            overlay_sink = VideoSink(session, "Neon_Scene_Gaze", args.neon_fps,
+                {"gaze_overlay": "nearest received gaze within 100 ms on phone clock"})
+        gaze_stream = session.outlet("Neon_Gaze", "Gaze", [
+            ("gaze_x", "pixels"), ("gaze_y", "pixels"), ("worn", "bool"),
+            ("source_unix_seconds", "s")])
         if not args.no_neon_recording:
             recording_id = device.recording_start()
             with session.lock:
@@ -618,16 +647,18 @@ def neon_worker(session):
             session.set_status("Neon scene", "Recording")
     finally:
         local_stop.set()
-        for child in children:
-            child.join()
-        sink.close()
-        if overlay_sink is not None:
-            overlay_sink.close()
-        try:
+        # Join producers first; attempt every cleanup even if an encoder/CSV
+        # fails to close. The owned Companion recording must still be saved.
+        with ExitStack() as cleanup:
+            cleanup.callback(device.close)
             if recording_id is not None:
-                device.recording_stop_and_save()
-        finally:
-            device.close()
+                cleanup.callback(device.recording_stop_and_save)
+            if overlay_sink is not None:
+                cleanup.callback(overlay_sink.close)
+            if sink is not None:
+                cleanup.callback(sink.close)
+            for child in children:
+                cleanup.callback(child.join)
 
 
 def cyton_worker(session):
@@ -691,8 +722,15 @@ def external_lsl_worker(session):
             due = 0
             correction = 0
             last = time.monotonic()
+            pending = None
             while True:
-                if local_clock() >= due:
+                if session.stop.is_set() and pending is None:
+                    # Drain the backlog present at shutdown. A still-running
+                    # sender must not keep this recorder alive indefinitely.
+                    pending = inlet.samples_available()
+                if pending is not None and pending <= 0:
+                    break
+                if pending is None and local_clock() >= due:
                     try:
                         correction = inlet.time_correction(timeout=.05)
                     except LslTimeoutError:
@@ -701,7 +739,8 @@ def external_lsl_worker(session):
                         with session.lock:
                             session.writer.write_clock_offset(sid, local_clock(), correction)
                         due = local_clock() + 5
-                samples, stamps = inlet.pull_chunk(timeout=.05, max_samples=4096)
+                samples, stamps = inlet.pull_chunk(timeout=.05 if pending is None else 0,
+                    max_samples=4096 if pending is None else min(4096, pending))
                 if samples:
                     with session.lock:
                         session.writer.write_samples(sid, stamps, samples)
@@ -718,8 +757,10 @@ def external_lsl_worker(session):
                 elif time.monotonic() - last > session.args.stall_timeout:
                     idle_events = full.channel_format() == 3 or full.type().lower() in ("markers", "events")
                     session.set_status(full.name(), "Listening (no recent events)" if idle_events else "No recent LSL samples")
-                if session.stop.is_set():
-                    break
+                if pending is not None:
+                    if not samples:
+                        break
+                    pending -= len(samples)
         finally:
             inlet.close_stream()
 
@@ -941,7 +982,6 @@ def run_view(session, deadline):
                 for line in eeg_lines:
                     line.set_data([], [])
             with session.lock:
-                event_text = " | ".join(session.events)
                 errors = len(session.errors)
                 active = session.gopro_clips[-1] if session.gopro_clips else None
                 gp_state = ("GoPros REC: " + active["title"] if active and active["stop_lsl"] is None

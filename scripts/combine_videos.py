@@ -11,7 +11,8 @@ import math
 import tempfile
 from pathlib import Path
 
-from session_layout import calibration_path, manifest_path, raw_file, session_root
+from session_layout import manifest_path, raw_file, session_root
+from video_sync import corrected_timestamps, read_frame_times
 
 import cv2
 import numpy as np
@@ -28,12 +29,7 @@ class TimedClip:
     def __init__(self, root, video, boundaries):
         self.path = raw_file(root, video["file"])
         self.video = video
-        with (raw_file(root, video["frame_times"])).open(newline="", encoding="utf-8") as file:
-            self.stamps = [float(row["lsl_timestamp"]) for row in csv.DictReader(file)]
-        if not self.stamps or not all(math.isfinite(t) for t in self.stamps):
-            raise ValueError(f"Missing/invalid frame timestamps: {video['file']}")
-        if any(b < a for a, b in zip(self.stamps, self.stamps[1:])):
-            raise ValueError(f"Nonmonotonic frame timestamps: {video['file']}")
+        self.stamps, _ = read_frame_times(raw_file(root, video["frame_times"]), video.get("frames"))
         fps = float(video.get("fps", 30))
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError(f"Invalid source frame rate: {video['file']}")
@@ -42,7 +38,6 @@ class TimedClip:
         self.end = boundary.get("stop_lsl") or self.stamps[-1] + 1/fps
         if self.start > self.stamps[0] or self.end <= self.stamps[-1]:
             raise ValueError(f"Clip boundaries do not contain frames: {video['file']}")
-        from video_sync import corrected_timestamps
         self.stamps, self.calibration = corrected_timestamps(root, video["file"], self.stamps)
         if self.calibration["mode"] != "arrival_time_only":
             self.start, self.end = float(self.stamps[0]), float(self.stamps[-1]) + 1/fps

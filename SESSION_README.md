@@ -108,6 +108,8 @@ Alignment/export takes additional encoding time after acquisition stops; wait fo
 `Saved session`. This is automatic **PC-timeline alignment**, not synchronization
 of sensor exposure clocks. USB/network/decode latency still contributes error;
 a visible synchronization event in all cameras is needed to measure that error.
+Repeated aligned exports receive numbered filenames, just like combined exports.
+Failed encoding attempts leave no published aligned-video/CSV pair.
 
 ## One combined video, including Neon
 
@@ -218,6 +220,9 @@ IDs and adds explicit frame correspondences. The default manual model interpolat
 measured offsets between anchors; outside their span it holds the closest measured
 offset. Original timestamps are preserved. Add at least two matches per original
 video; these manual matches do not establish independent validation by themselves.
+Adding a manual match switches that video's model to piecewise correction and
+clears its previous automatic validation, including the session-wide spread
+claim. Contradictory matches are rejected before changing the calibration file.
 
 ```powershell
 python scripts/video_sync.py recordings/SESSION_FOLDER
@@ -357,6 +362,10 @@ Worker failures produce a nonzero exit status. Stop normally and wait for
 can leave unfinished videos. Each encoder runs in its device worker; if the PC
 cannot encode all cameras fast enough, lower camera resolution or use a faster
 PC. Preview images alone are resized; saved frames retain received resolution.
+On a normal stop, external LSL inlets drain the samples already queued when each
+consumer observes the stop request. Samples still in transit are outside this
+shutdown snapshot. Calibration and export reject CSVs with missing, reordered,
+or duplicate frame indices, mismatched recorded counts, or invalid frame times.
 
 GoPro decoding starts immediately after the webcam command to reduce lost startup
 headers. H.264 messages such as `non-existing PPS`, `decode_slice_header error`,

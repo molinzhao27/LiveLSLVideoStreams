@@ -20,6 +20,25 @@ from session_layout import calibration_path, manifest_path, raw_file, session_ro
 import numpy as np
 
 
+def read_frame_times(path, expected_count=None):
+    """Return timestamps and CSV rows after checking their encoded-frame indices."""
+    path = Path(path)
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        rows = list(csv.DictReader(file))
+    try:
+        indices = [int(row["frame_index"]) for row in rows]
+        timestamps = np.asarray([float(row["lsl_timestamp"]) for row in rows])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{path.name}: invalid frame index or timestamp") from exc
+    if not rows or (expected_count is not None and len(rows) != expected_count):
+        raise ValueError(f"{path.name}: frame CSV does not match the recorded frame count")
+    if indices != list(range(len(rows))):
+        raise ValueError(f"{path.name}: frame indices must be consecutive from zero")
+    if not np.isfinite(timestamps).all() or np.any(np.diff(timestamps) <= 0):
+        raise ValueError(f"{path.name}: frame timestamps must be finite and strictly increasing")
+    return timestamps, rows
+
+
 def anchor_clock_times(timestamps, anchors):
     """Read legacy whole-frame anchors or interpolated transition anchors."""
     times = np.asarray(timestamps, dtype=float)
@@ -40,6 +59,8 @@ def anchor_clock_times(timestamps, anchors):
 
 def corrected_timestamps(folder, filename, timestamps):
     original = np.asarray(timestamps, dtype=float)
+    if original.ndim != 1 or not len(original) or not np.isfinite(original).all() or np.any(np.diff(original) <= 0):
+        raise ValueError(f"{filename}: frame timestamps must be finite and strictly increasing")
     report = {"mode": "arrival_time_only", "video": filename}
     path = calibration_path(folder)
     if not path.exists():
@@ -62,10 +83,8 @@ def corrected_timestamps(folder, filename, timestamps):
     clock_name = entry.get("clock", "lsl_arrival")
     if clock_name == "source_unix_seconds":
         csv_path = raw_file(folder, filename).with_suffix(".frames.csv")
-        with csv_path.open(newline="") as file:
-            rows = list(csv.DictReader(file))
+        recorded, rows = read_frame_times(csv_path, len(original))
         source = np.asarray([float(r.get("source_unix_seconds") or "nan") for r in rows])
-        recorded = np.asarray([float(r["lsl_timestamp"]) for r in rows])
         if (len(source) != len(original) or not np.isfinite(source).all() or np.any(np.diff(source) <= 0)
                 or not np.allclose(recorded, original, rtol=0, atol=1e-8)):
             raise ValueError(f"{filename}: missing or mismatched source-clock frame timestamps")
@@ -101,18 +120,18 @@ def corrected_timestamps(folder, filename, timestamps):
 
 
 def add_anchor(folder, filename, frame_index, burst, phase):
-    import csv
     root = session_root(folder)
     manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))
+    if not manifest.get("finished"):
+        raise ValueError("Stop recording before adding calibration anchors")
     video = next((v for v in manifest.get("videos", []) if v["file"] == filename), None)
     if video is None:
         raise ValueError("Video is not an original recording listed in session.json")
     references = [s for s in manifest.get("sync_flashes", []) if s["burst"] == burst and s["phase"] == phase]
     if len(references) != 1 or not phase.startswith(("ON_", "OFF_")):
         raise ValueError("Choose a unique ON/OFF transition from the recorded sync flashes")
-    with (raw_file(root, video["frame_times"])).open(newline="") as file:
-        frame_count = sum(1 for _ in csv.DictReader(file))
-    if frame_index < 0 or frame_index >= frame_count:
+    timestamps, _ = read_frame_times(raw_file(root, video["frame_times"]), video.get("frames"))
+    if type(frame_index) is not int or frame_index < 0 or frame_index >= len(timestamps):
         raise ValueError("Frame index outside the original video")
     reference = references[0]
     if not math.isfinite(reference["lsl_timestamp"]):
@@ -125,6 +144,16 @@ def add_anchor(folder, filename, frame_index, burst, phase):
         raise ValueError("This frame or flash is already matched; edit sync_calibration.json to correct it")
     entry["anchors"].append({"frame_index": frame_index, "reference_lsl": reference["lsl_timestamp"],
                               "burst": burst, "phase": phase})
+    entry["anchors"].sort(key=lambda anchor: anchor["frame_index"])
+    observed = anchor_clock_times(timestamps, entry["anchors"])
+    references = np.asarray([anchor["reference_lsl"] for anchor in entry["anchors"]], dtype=float)
+    if not np.isfinite(references).all() or np.any(np.diff(references) <= 0) or np.any(np.diff(observed) <= 0):
+        raise ValueError("Flash matches must have increasing finite timestamps")
+    # A changed mapping has not passed the old held-out flash validation.
+    entry["model"] = "piecewise"
+    entry.pop("validation", None)
+    data.pop("validation", None)
+    data["method"] = "Measured flash anchors with manual edits; independent validation required"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")

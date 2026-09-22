@@ -224,7 +224,7 @@ class MarkerBuffer:
 
 def generate_path(out_dir: Path, label: str) -> Path:
     """recordings/recording_<date>_<time>[_label].xdf"""
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in label).strip("-")
     return out_dir / (f"recording_{stamp}" + (f"_{safe}" if safe else "") + ".xdf")
 

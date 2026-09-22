@@ -9,7 +9,6 @@ MP4 images remain in their separate files; XDF contains their frame clocks.
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import struct
@@ -21,7 +20,7 @@ from session_layout import calibration_path, manifest_path, raw_file, session_ro
 
 import numpy as np
 
-from video_sync import corrected_timestamps
+from video_sync import corrected_timestamps, read_frame_times
 from xdf_writer import XDF_MAGIC, NUMPY_DTYPES, _varlen
 
 
@@ -70,11 +69,7 @@ def _plans(root, manifest, headers):
     for video in manifest.get("videos", []):
         if not video.get("frames", 0):
             continue
-        with (raw_file(root, video["frame_times"])).open(newline="") as file:
-            rows = list(csv.DictReader(file))
-        raw = np.array([float(row["lsl_timestamp"]) for row in rows])
-        if len(raw) != video["frames"] or any(int(r["frame_index"]) != i for i, r in enumerate(rows)):
-            raise ValueError(f"{video['file']}: frame CSV does not match the recorded frame count/indices")
+        raw, _ = read_frame_times(raw_file(root, video["frame_times"]), video["frames"])
         corrected, report = corrected_timestamps(root, video["file"], raw)
         if report["mode"] != "measured_flash_correction":
             raise ValueError(f"Missing video calibration: {video['file']}; run calibrate_sync.py first")
@@ -168,6 +163,8 @@ def export_synced_xdf(folder):
         output = root/f"sync_streams_{index}.xdf"
     with tempfile.NamedTemporaryFile(dir=root, prefix=".sync_xdf_", suffix=".tmp", delete=False) as file:
         temporary = Path(file.name)
+    temporary_report = temporary.with_suffix(".json")
+    report_path = output.with_suffix(".json")
     try:
         with temporary.open("wb") as file:
             file.write(XDF_MAGIC)
@@ -226,12 +223,19 @@ def export_synced_xdf(folder):
                 raise ValueError(f"{plan['name']}: missing frames or incomplete XDF footer")
             report["streams"].append({"id": sid, "name": plan["name"], "samples": plan["count"],
                 "video_calibrations": plan["reports"], "preview_frames_outside_recorded_clips": plan["outside"]})
-        # Windows rename refuses an existing destination; never replace an export.
-        temporary.rename(output)
+        # Prepare both files before publishing either; a failed report must not
+        # leave an XDF that looks like a completed export.
+        report["file"] = output.name
+        temporary_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        temporary_report.rename(report_path)
+        try:
+            temporary.rename(output)
+        except BaseException:
+            report_path.unlink()
+            raise
     finally:
         temporary.unlink(missing_ok=True)
-    report["file"] = output.name
-    output.with_suffix(".json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        temporary_report.unlink(missing_ok=True)
     print(f"Saved {output}: corrected {len(plans)} video-frame streams; retained {len(headers)-len(plans)} other streams unchanged")
     return output
 

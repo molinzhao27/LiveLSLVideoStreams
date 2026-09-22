@@ -32,6 +32,48 @@ class CombinedVideoTests(unittest.TestCase):
         self.assertEqual([grid_shape(n) for n in (1,2,3,4,5,6,7,9,10)],
                          [(1,1),(1,2),(2,2),(2,2),(2,3),(2,3),(3,3),(3,3),(3,4)])
 
+    def test_rejects_missing_or_reordered_frame_csv_rows_before_export(self):
+        for defect in ("count", "index", "duplicate_timestamp"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                video = self.clip(root, "Neon_Scene", [10, 10.1, 10.2], (0, 0, 255))
+                csv_path = root / video["frame_times"]
+                with csv_path.open() as file:
+                    rows = list(csv.reader(file))
+                if defect == "count":
+                    rows.pop()
+                elif defect == "index":
+                    rows[2][0] = "2"
+                else:
+                    rows[2][1] = rows[1][1]
+                with csv_path.open("w", newline="") as file:
+                    csv.writer(file).writerows(rows)
+                (root / "session.json").write_text(json.dumps({"finished": "test", "videos": [video]}))
+                with self.assertRaisesRegex(ValueError, "frame|timestamp"):
+                    combine_session(root, fps=10, width=320, height=240, include_lsl=False)
+                self.assertFalse(list(root.glob("combined*")))
+
+    def test_aligned_exports_preserve_previous_outputs_and_cleanup_failure(self):
+        from record_session import align_gopro_video
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = self.clip(root, "GoPro_1", [10, 10.1], (0, 0, 255))
+            path, times = root / video["file"], root / video["frame_times"]
+            first = align_gopro_video(path, times, 10, 10.2, 10)
+            saved = {name: (root / first[name]).read_bytes() for name in ("file", "frame_times")}
+            second = align_gopro_video(path, times, 10, 10.2, 10)
+            self.assertNotEqual(first["file"], second["file"])
+            for name, content in saved.items():
+                self.assertEqual((root / first[name]).read_bytes(), content)
+            existing = set(root.iterdir())
+            from unittest.mock import MagicMock
+            capture = MagicMock()
+            capture.read.side_effect = [(True, np.zeros((48, 64, 3), np.uint8)), (False, None)]
+            with patch("cv2.VideoCapture", return_value=capture):
+                with self.assertRaisesRegex(RuntimeError, "fewer frames"):
+                    align_gopro_video(path, times, 10, 10.2, 10)
+            self.assertEqual(set(root.iterdir()), existing)
+
     def test_failed_decode_leaves_no_export_and_retry_uses_original_name(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -414,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"LSL marker stream '{args.stream_name}' is live; start your recording now.")
 
     root = tk.Tk()
-    app = EventButtonApp(root, sender, args)
+    EventButtonApp(root, sender, args)
     try:
         root.mainloop()
     finally:

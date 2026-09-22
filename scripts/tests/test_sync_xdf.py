@@ -4,6 +4,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pyxdf
@@ -94,6 +95,17 @@ class SyncXdfTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing video calibration"):
                 export_synced_xdf(root)
             self.assertFalse((root/"sync_streams.xdf").exists())
+
+    def test_report_write_failure_does_not_publish_an_incomplete_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.make_session(root)
+            with patch.object(Path, "write_text", side_effect=OSError("report disk full")):
+                with self.assertRaisesRegex(OSError, "report disk full"):
+                    export_synced_xdf(root)
+            self.assertFalse(list(root.glob("sync_streams*")))
+            self.assertFalse(list(root.glob(".sync_xdf_*")))
+            self.assertEqual(export_synced_xdf(root).name, "sync_streams.xdf")
 
     def test_mismatched_frame_times_reject_export_and_remove_temporary(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -78,12 +78,161 @@ class RecordingTests(unittest.TestCase):
 
         for inlet in inlets:
             inlet.info.return_value = info
+            inlet.samples_available.return_value = 0
         with patch.object(app, "StreamInlet", side_effect=inlets), \
                 patch.object(app, "resolve_streams", return_value=[info]), \
                 patch.object(session, "spawn", side_effect=spawn), \
                 patch.object(session.stop, "wait", return_value=False):
             app.external_lsl_worker(session)
         return errors
+
+    def test_external_lsl_drains_shutdown_backlog_without_chasing_new_samples(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            inlet = MagicMock()
+            inlet.time_correction.return_value = 0.0
+            reads = 0
+
+            def pull(**kwargs):
+                nonlocal reads
+                reads += 1
+                if reads == 1:
+                    session.stop.set()
+                    inlet.samples_available.return_value = 5000
+                    return [[1.0]], [10.0]
+                count = kwargs["max_samples"]
+                self.assertEqual(kwargs["timeout"], 0)
+                return [[float(reads)]] * count, [10.0 + reads] * count
+
+            inlet.pull_chunk.side_effect = pull
+            try:
+                self.assertEqual(self.run_mock_lsl(session, [inlet]), [])
+            finally:
+                session.close()
+            stream = read_streams(session.raw_path / "streams.xdf")["TestExternal"]
+            self.assertEqual(len(stream["time_stamps"]), 5001)
+            self.assertEqual(reads, 3)
+            inlet.samples_available.assert_called_once()
+
+    def test_neon_setup_failure_closes_connected_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            device = MagicMock()
+            try:
+                with patch.object(app, "connect_neon", return_value=device), \
+                        patch.object(app, "VideoSink", side_effect=OSError("stream setup failed")):
+                    with self.assertRaisesRegex(OSError, "stream setup failed"):
+                        app.neon_worker(session)
+                device.recording_stop_and_save.assert_not_called()
+                device.close.assert_called_once()
+            finally:
+                session.close()
+
+    def test_neon_sink_close_failure_still_saves_phone_recording(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video", "--record-gaze-overlay"]))
+            device = MagicMock()
+            device.recording_start.return_value = "owned-recording"
+            sinks = [MagicMock(), MagicMock()]
+            sinks[0].close.side_effect = OSError("CSV flush failed")
+
+            def receive(**kwargs):
+                session.stop.set()
+                return None
+
+            device.receive_scene_video_frame.side_effect = receive
+            try:
+                with patch.object(app, "connect_neon", return_value=device), \
+                        patch.object(app, "VideoSink", side_effect=sinks), \
+                        patch.object(session, "spawn", return_value=MagicMock()):
+                    with self.assertRaisesRegex(OSError, "CSV flush failed"):
+                        app.neon_worker(session)
+                for sink in sinks:
+                    sink.close.assert_called_once()
+                device.recording_stop_and_save.assert_called_once()
+                device.close.assert_called_once()
+            finally:
+                session.close()
+
+    def test_video_sink_release_failure_still_closes_csv_and_records_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            sink = app.VideoSink(session, "TestCamera", 30)
+            sink.writer = MagicMock()
+            sink.writer.release.side_effect = OSError("encoder close failed")
+            sink.file = MagicMock()
+            sink.count = 7
+            try:
+                with self.assertRaisesRegex(OSError, "encoder close failed"):
+                    sink.close()
+                sink.file.close.assert_called_once()
+                self.assertEqual(session.manifest["videos"][0]["frames"], 7)
+            finally:
+                session.args.no_combined_video = True
+                session.close()
+
+    def test_gopro_decode_failures_trigger_stall_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            camera = MagicMock(label="TestCamera", base_url="http://camera", host_ip="127.0.0.1")
+            camera.webcam_start_auto.return_value = {"port": 8554}
+            capture = MagicMock()
+            capture.isOpened.return_value = True
+            capture.grab.side_effect = [True, True, RuntimeError("loop never checked the stall")]
+            capture.retrieve.return_value = (False, None)
+            try:
+                with patch("cv2.VideoCapture", return_value=capture), \
+                        patch("gopro_control.GoProHttp"), patch.object(session, "spawn"), \
+                        patch.object(app.time, "monotonic", side_effect=[0, 100, 200]):
+                    with self.assertRaisesRegex(RuntimeError, "Video stalled"):
+                        app.gopro_worker(session, camera, 0)
+                capture.release.assert_called_once()
+                camera.webcam_stop.assert_called_once()
+            finally:
+                session.close()
+
+    def test_gopro_status_storage_errors_are_not_treated_as_network_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            camera = MagicMock(label="TestCamera", base_url="http://camera", host_ip="127.0.0.1")
+            camera.webcam_start_auto.return_value = {"port": 8554}
+            capture = MagicMock()
+            capture.grab.side_effect = lambda: session.stop.set()
+            status_camera = MagicMock()
+            status_camera.raw_status.return_value = {}
+            try:
+                with patch("cv2.VideoCapture", return_value=capture), \
+                        patch("gopro_control.GoProHttp", return_value=status_camera), \
+                        patch.object(session, "spawn") as spawn:
+                    app.gopro_worker(session, camera, 0)
+                _, poll_status, client = spawn.call_args.args
+                session.stop.clear()
+                with patch.object(session, "push", side_effect=OSError("disk full")), \
+                        patch.object(session.stop, "wait", side_effect=lambda _: session.stop.set()):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        poll_status(client)
+            finally:
+                session.close()
+
+    def test_gopro_cleanup_failure_still_stops_camera(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            camera = MagicMock(label="TestCamera", base_url="http://camera", host_ip="127.0.0.1")
+            camera.webcam_start_auto.return_value = {"port": 8554}
+            capture = MagicMock()
+            capture.grab.side_effect = lambda: session.stop.set()
+            capture.release.side_effect = OSError("decoder release failed")
+            recorder = MagicMock()
+            try:
+                with patch("cv2.VideoCapture", return_value=capture), \
+                        patch.object(app, "GoProRecorder", return_value=recorder), \
+                        patch("gopro_control.GoProHttp"), patch.object(session, "spawn"):
+                    with self.assertRaisesRegex(OSError, "decoder release failed"):
+                        app.gopro_worker(session, camera, 0)
+                recorder.close.assert_called_once()
+                camera.webcam_stop.assert_called_once()
+            finally:
+                session.close()
 
     def test_external_lsl_retries_failed_connection(self):
         with tempfile.TemporaryDirectory() as folder:

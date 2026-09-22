@@ -6,11 +6,10 @@ clock before interpolating its measured offsets (unlike standard XDF import).
 """
 from __future__ import annotations
 
-import csv
 import json
-from pathlib import Path
 
-from session_layout import calibration_path, manifest_path, raw_file, session_root
+from session_layout import calibration_path, raw_file, session_root
+from video_sync import anchor_clock_times, read_frame_times
 
 import cv2
 import numpy as np
@@ -54,16 +53,17 @@ def neon_gaze_times(root, manifest, stream):
     entry = calibration.get("videos", {}).get(scene["file"])
     if entry is None:
         return None
-    with (raw_file(root, scene["frame_times"])).open(newline="") as file:
-        rows = list(csv.DictReader(file))
+    _, rows = read_frame_times(raw_file(root, scene["frame_times"]), scene.get("frames"))
     anchors = sorted(entry.get("anchors", []), key=lambda a: a["frame_index"])
     if len(anchors) < 2:
         raise ValueError("Neon scene calibration needs at least two anchors")
-    from video_sync import anchor_clock_times
     phone_frames = np.array([float(row.get("source_unix_seconds") or "nan") for row in rows])
+    if not np.isfinite(phone_frames).all() or np.any(np.diff(phone_frames) <= 0):
+        raise ValueError("Invalid Neon scene source timestamps")
     phone = anchor_clock_times(phone_frames-phone_frames[0], anchors)
     references = np.array([a["reference_lsl"] for a in anchors], dtype=float)
-    if not np.isfinite(phone).all() or not np.isfinite(references).all() or np.any(np.diff(phone) <= 0):
+    if (not np.isfinite(phone).all() or not np.isfinite(references).all()
+            or np.any(np.diff(phone) <= 0) or np.any(np.diff(references) <= 0)):
         raise ValueError("Invalid Neon source-clock calibration anchors")
     source = np.asarray(stream["time_series"], dtype=float)[:, labels.index("source_unix_seconds")]
     if not np.isfinite(source).all() or np.any(np.diff(source) < 0):
