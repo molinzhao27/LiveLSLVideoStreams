@@ -130,9 +130,10 @@ class LslPanel:
     kinds = ("EEG", "Accelerometer", "Gaze")
     label = "LSL data"
 
-    def __init__(self, signals, window=4., warnings=None):
+    def __init__(self, signals, window=4., warnings=None, marker_times=None):
         self.signals, self.window = signals, window
         self.warnings = warnings or []
+        self.marker_times = np.sort(np.asarray(marker_times if marker_times is not None else [], dtype=float))
         self.source_file = "streams.xdf"
 
     @classmethod
@@ -144,11 +145,22 @@ class LslPanel:
         streams, _ = pyxdf.load_xdf(str(raw_file(root, "streams.xdf")), synchronize_clocks=False, dejitter_timestamps=False)
         candidates = {kind: [] for kind in cls.kinds}
         warnings = []
+        marker_times = []
         for stream in streams:
             info = stream["info"]
             kind = first(info, "type").lower()
             name = first(info, "name")
             values = stream["time_series"]
+            if (isinstance(values, list) or first(info, "channel_format") == "string"
+                    or kind in ("marker", "markers", "event", "events")):
+                try:
+                    times, _ = pc_timestamps(stream)
+                    if not np.isfinite(times).all():
+                        raise ValueError("Invalid event timestamps")
+                    marker_times.extend(times)
+                except (ValueError, IndexError, KeyError) as exc:
+                    warnings.append(f"{name}: {exc}")
+                continue
             if not isinstance(values, np.ndarray) or values.ndim != 2 or not len(values) or not values.shape[1]:
                 continue
             if kind == "eeg" or name in ("EEGRaw", "Cyton_EEG"):
@@ -174,16 +186,17 @@ class LslPanel:
             except (ValueError, IndexError, KeyError) as exc:
                 warnings.append(f"{name}: {exc}")
         signals = {kind: max(items, key=lambda item: item[:2])[2] for kind, items in candidates.items() if items}
-        if not signals and not warnings:
+        if not signals and not warnings and not marker_times:
             return None
         for warning in warnings:
             print("LSL data panel: " + warning, flush=True)
-        panel = cls(signals, window, warnings)
+        panel = cls(signals, window, warnings, marker_times)
         panel.source_file = raw_file(root, "streams.xdf").relative_to(root).as_posix()
         return panel
 
     def report(self):
         return {"file": self.source_file, "history_seconds": self.window,
+                "event_marker_count": len(self.marker_times),
                 "streams": {kind: signal.report() for kind, signal in self.signals.items()},
                 "missing": [kind for kind in self.kinds if kind not in self.signals], "warnings": self.warnings,
                 "display": "Scrolling raw values, centered per channel with window-relative amplitude scales; no filtering",
@@ -206,19 +219,26 @@ class LslPanel:
         # Render a readable native-resolution panel, then shrink only if needed.
         width, height = max(width, 640), max(height, 480)
         image = np.full((height, width, 3), 255, np.uint8)
-        def text(value, x, y, color=(35, 35, 35), scale=.43):
+        def text(value, x, y, color=(0, 0, 0), scale=.43):
             cv2.putText(image, value, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
         text(f"Time: {stamp-start:.2f} s", 12, 23, scale=.55)
-        text(f"{self.window:g}-second window, centered traces, per-channel scale", 12, 44, (100, 100, 100), .38)
+        text(f"{self.window:g}-second window, centered traces, per-channel scale", 12, 44, scale=.38)
         top, usable = 52, height-82
         heights = [int(usable*.52), int(usable*.26)]
         heights.append(usable-sum(heights))
+        left, right = 110, width-125
+        marker_lo = np.searchsorted(self.marker_times, stamp-self.window, side="left")
+        marker_hi = np.searchsorted(self.marker_times, stamp, side="right")
+        marker_x = np.unique(np.rint(left+(self.marker_times[marker_lo:marker_hi]
+                                          -(stamp-self.window))/self.window*(right-left)).astype(int))
+        plot_bands = []
         for kind, band in zip(self.kinds, heights):
             signal = self.signals.get(kind)
-            cv2.line(image, (10, top), (width-10, top), (210, 210, 210), 1)
+            plot_bands.append((top+25, top+band-3))
+            cv2.line(image, (10, top), (width-10, top), (0, 0, 0), 1)
             text(kind, 12, top+18, scale=.44)
             if signal is None:
-                text("Not recorded", 16, top+44, (110, 110, 110))
+                text("Not recorded", 16, top+44)
                 top += band
                 continue
             lo = int(np.searchsorted(signal.times, stamp-self.window, side="left"))
@@ -227,14 +247,12 @@ class LslPanel:
             values = signal.values[lo:hi]
             latest = signal.latest(stamp)
             if latest < 0:
-                text("No recent valid samples", width-210, top+18, (110, 110, 110), .38)
+                text("No recent valid samples", width-210, top+18, scale=.38)
             lane = (band-30)/signal.values.shape[1]
-            left, right = 110, width-125
             for ch in range(signal.values.shape[1]):
                 center = round(top+29+(ch+.5)*lane)
-                color = (35, 35, 35)
+                color = (0, 0, 0)
                 text(signal.labels[ch][:13], 12, center+4, color, .36)
-                cv2.line(image, (left, center), (right, center), (235, 235, 235), 1)
                 finite = np.isfinite(values[:, ch])
                 if finite.any():
                     baseline = float(np.median(values[finite, ch]))
@@ -247,9 +265,13 @@ class LslPanel:
                         points = np.column_stack([x[segment], y[segment]]).astype(np.int32)
                         if len(points) > 1:
                             cv2.polylines(image, [points], False, color, 1, cv2.LINE_AA)
-                    text(f"+/-{scale:.2g} {signal.units[ch]}"[:24], right+8, center+4, (100, 100, 100), .32)
-            cv2.line(image, (right, top+25), (right, top+band-3), (180, 180, 180), 1)
+                    text(f"+/-{scale:.2g} {signal.units[ch]}"[:24], right+8, center+4, scale=.32)
+            cv2.line(image, (right, top+25), (right, top+band-3), (0, 0, 0), 1)
             top += band
-        text(f"-{self.window:g} s", 110, height-10, (100, 100, 100), .37)
-        text("0 s", width-125, height-10, (100, 100, 100), .37)
+        # Draw last so events remain visible over traces and at the current-time edge.
+        for x in marker_x:
+            for y1, y2 in plot_bands:
+                cv2.line(image, (int(x), y1), (int(x), y2), (0, 0, 255), 2)
+        text(f"-{self.window:g} s", left, height-10, scale=.37)
+        text("0 s", right, height-10, scale=.37)
         return image

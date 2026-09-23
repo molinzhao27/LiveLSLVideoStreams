@@ -93,7 +93,7 @@ def draw_tile(canvas, rectangle, label, frame, age=0):
     x, y, width, height = rectangle
     header = min(30, max(14, height // 8))
     tile = canvas[y:y+height, x:x+width]
-    tile[:] = (22, 22, 22)
+    tile[:] = (0, 0, 0)
     if frame is not None:
         scale = min(width / frame.shape[1], (height-header) / frame.shape[0])
         w, h = max(1, round(frame.shape[1]*scale)), max(1, round(frame.shape[0]*scale))

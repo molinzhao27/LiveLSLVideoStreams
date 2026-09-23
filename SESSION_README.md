@@ -38,7 +38,9 @@ ordinary video playback/pausing/seeking keeps the charts with the camera images.
 The panel shows the first eight EEG channels, accelerometer X/Y/Z, and gaze X/Y,
 with four seconds of scrolling history. Traces are centered and scaled separately
 per channel for visibility; each scale appears at the right. The panel uses a
-plain white background, black traces, and simple section/channel labels.
+pure white background, pure black traces and labels, and red vertical lines for
+recorded events. Event lines use recorded LSL clock corrections and scroll with
+the traces; future events are not shown. Camera headers and letterboxing are pure black.
 Missing streams and stale/invalid samples are labeled; gaps are not connected.
 No waveform filtering, data resampling, or XDF modification is performed.
 
