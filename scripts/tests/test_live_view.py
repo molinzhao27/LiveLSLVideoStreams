@@ -11,7 +11,7 @@ import numpy as np
 from pylsl import local_clock
 
 import record_session as app
-from live_view import LiveViewer, trace_envelope
+from live_view import CameraImage, LiveViewer, trace_envelope
 
 
 class LiveViewerTests(unittest.TestCase):
@@ -112,6 +112,75 @@ class LiveViewerTests(unittest.TestCase):
             viewer._invalidate()  # The resize event uses this same callback.
             viewer.draw()
             self.assertEqual(draw.call_count, 3)
+
+    def test_blitted_updates_match_a_full_redraw_after_text_and_frame_changes(self):
+        viewer = self.viewer()
+        now = local_clock()
+        self.session.preview_data("EEG", [[1, 2], [3, 1]], [now-.1, now])
+        viewer.selected = "EEG"
+        frame = np.zeros((48, 64, 3), np.uint8)
+        title, long_title = viewer.camera_axes[0].title, None
+        # Titles grow, shrink, repeat and change, exercising cached text and old extents.
+        for age, status in ((0, ""), (3, "ERROR: a long camera failure message"), (0, ""), (0, ""), (1, "")):
+            frame = frame.copy()
+            frame[:, :, 1] += 40
+            self.session.preview_frame("GoPro_1", frame, now-age)
+            self.session.set_status("GoPro_1", status)
+            with patch("live_view.local_clock", return_value=now):
+                viewer.update()
+            if status:
+                viewer.draw()
+                long_title = title.get_window_extent()
+                continue
+            with patch.object(viewer.canvas, "blit") as blit:
+                viewer.draw()
+            if long_title is not None:
+                # A GUI must also repaint where the longer message used to be.
+                self.assertTrue(any(call.args[0].contains(long_title.x0, long_title.y0)
+                                    and call.args[0].contains(long_title.x1, long_title.y1)
+                                    for call in blit.call_args_list))
+                long_title = None
+        self.assertIsNotNone(viewer.background)
+        blitted = np.array(viewer.canvas.buffer_rgba())
+        viewer._invalidate()
+        viewer.draw()
+        np.testing.assert_array_equal(blitted, np.asarray(viewer.canvas.buffer_rgba()))
+
+    def test_blits_only_animated_regions(self):
+        viewer = self.viewer()
+        self.session.preview_frame("GoPro_1", np.zeros((48, 64, 3), np.uint8), local_clock())
+        viewer.update()
+        viewer.draw()
+        with patch.object(viewer.canvas, "blit") as blit:
+            viewer.update()
+            viewer.draw()
+        area = sum(call.args[0].width*call.args[0].height for call in blit.call_args_list)
+        self.assertLess(area, .6*viewer.figure.bbox.width*viewer.figure.bbox.height)
+        image = viewer.images[0].get_window_extent()
+        self.assertTrue(any(call.args[0].contains(image.x0+1, image.y0+1)
+                            and call.args[0].contains(image.x1-1, image.y1-1) for call in blit.call_args_list))
+
+    def test_camera_frames_are_placed_like_matplotlib_images(self):
+        viewer = self.viewer()
+        frame = np.zeros((90, 160, 3), np.uint8)
+        frame[:30, :80] = (0, 0, 255)     # Red (BGR) top-left.
+        frame[60:, 100:] = (255, 0, 0)    # Blue bottom-right.
+        self.session.preview_frame("GoPro_1", frame, local_clock())
+        viewer.update()
+        viewer.draw()
+        box = viewer.camera_axes[0].bbox
+        height = viewer.canvas.buffer_rgba().shape[0]
+        rows = slice(round(height-box.y1), round(height-box.y0))
+        columns = slice(round(box.x0), round(box.x1))
+        fast = np.array(viewer.canvas.buffer_rgba())[rows, columns, :3].astype(int)
+        with patch.object(CameraImage, "_target", return_value=None):
+            viewer._invalidate()
+            viewer.draw()
+        generic = np.asarray(viewer.canvas.buffer_rgba())[rows, columns, :3].astype(int)
+        # Only interpolation at block edges may differ.
+        self.assertGreater(np.mean(np.abs(fast-generic).max(axis=2) < 16), .97)
+        # Vector exports use Matplotlib's generic image path.
+        viewer.figure.savefig(io.BytesIO(), format="pdf")
 
     def test_nonblitting_canvas_falls_back_to_full_draw(self):
         with patch.object(FigureCanvasAgg, "supports_blit", False):

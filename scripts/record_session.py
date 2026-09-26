@@ -41,10 +41,12 @@ def safe_name(value):
 def gaze_on_scene(frame, source_unix, source_size, gaze_samples, max_gap=.1):
     """Draw only a valid gaze point matched on the phone's clock (BGR image)."""
     import cv2
-    candidates = [v for _, v in gaze_samples if len(v) >= 4 and np.isfinite(v[3])]
-    if not candidates or not np.isfinite(source_unix):
+    # One array for the whole history: this runs per scene frame for ~200 Hz gaze.
+    candidates = np.array([v[:4] for _, v in gaze_samples if len(v) >= 4], dtype=float).reshape(-1, 4)
+    candidates = candidates[np.isfinite(candidates[:, 3])]
+    if not len(candidates) or not np.isfinite(source_unix):
         return frame
-    gaze = min(candidates, key=lambda v: abs(v[3] - source_unix))
+    gaze = candidates[np.argmin(np.abs(candidates[:, 3] - source_unix))]
     # Select closest first: never substitute an older worn/valid point.
     if abs(gaze[3] - source_unix) > max_gap or not np.isfinite(gaze[:3]).all() or gaze[2] <= 0:
         return frame

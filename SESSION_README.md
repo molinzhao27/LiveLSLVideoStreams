@@ -303,10 +303,14 @@ names/types/channel metadata are retained in the XDF. Numeric acquisition rates
 remain independent of the preview refresh rate. The selected stream's plot shows
 every channel, centered and vertically offset for display; recordings retain original values.
 
-The live viewer targets one update every 80 ms, showing the latest available
+The live viewer targets 30 updates per second, showing the latest available
 camera frames. It caches the layout, copies only the selected signal and gaze
 histories, and limits plotted EEG vertices while retaining peaks and missing-data
-gaps. Slow rendering does not build a queue of old preview frames. Display buffers
+gaps. Camera previews are scaled once by OpenCV and copied straight into the
+window buffer; unchanged titles reuse their rendered pixels; and each refresh
+sends only the changing areas to the window (with TkAgg on Windows, every sent
+pixel is copied into Tk). Slow rendering does not build a queue of old preview
+frames and always leaves time for buttons and acquisition threads. Display buffers
 use a separate lock from recording writes. Native backends without blitting use
 a full-draw fallback. Actual refresh rate depends on the computer and backend.
 The dependency file requires Matplotlib 3.7 or newer for the viewer controls.
@@ -314,8 +318,9 @@ The dependency file requires Matplotlib 3.7 or newer for the viewer controls.
 To measure the viewer without connecting devices, run
 `python scripts/benchmark_viewer.py --backend Agg --seconds 6`.
 On macOS, use `--backend MacOSX` to include the native window and event loop;
-on Windows, use an installed GUI backend such as `TkAgg`. The benchmark supplies
-five camera previews and twelve eight-channel numeric streams at 250 Hz.
+on Windows, use `--backend TkAgg`. The benchmark supplies five camera previews,
+twelve eight-channel numeric streams at 250 Hz, and 200 Hz gaze.
+`blit_megapixels_per_update` is the area sent to the window per refresh.
 
 ## Saved files and timing
 

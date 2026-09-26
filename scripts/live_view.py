@@ -4,10 +4,19 @@ from __future__ import annotations
 import math
 import time
 
+import cv2
 import numpy as np
+from matplotlib.backends.backend_agg import RendererAgg
+from matplotlib.image import AxesImage
+from matplotlib.lines import Line2D
+from matplotlib.text import Text
+from matplotlib.transforms import Bbox
 from pylsl import local_clock
 
-REFRESH_INTERVAL = .08
+REFRESH_INTERVAL = 1/30
+# Always leave this much time for GUI events and acquisition threads (GIL),
+# even when a slow PC cannot render at REFRESH_INTERVAL.
+MIN_EVENT_TIME = .01
 
 
 def trace_envelope(times, values, max_points):
@@ -33,6 +42,66 @@ def trace_envelope(times, values, max_points):
     return times[indices], result
 
 
+class CameraImage(AxesImage):
+    """A BGR camera frame, scaled once by OpenCV and copied into the Agg buffer.
+
+    Matplotlib's generic image path (masking, RGBA conversion, resampling and
+    alpha compositing) costs several milliseconds per camera per refresh; an
+    opaque, axis-aligned frame only needs a resize and a pixel copy. Zoomed or
+    panned views and non-Agg renderers (vector savefig) use the generic path.
+    """
+
+    def __init__(self, ax, bgr):
+        super().__init__(ax, origin="upper", interpolation="nearest")
+        self._scaled = None
+        self.set_frame(bgr)
+
+    def set_frame(self, bgr):
+        self._bgr = bgr
+        self._scaled = None
+        h, w = bgr.shape[:2]
+        if self._extent is None or tuple(self._extent) != (0, w, h, 0):
+            self.set_extent((0, w, h, 0))
+        self.stale = True
+
+    def get_cursor_data(self, event):
+        return None
+
+    def _target(self, renderer):
+        """Integer device-pixel box (left, top row, width, height), or None."""
+        left, right, bottom, top = self.get_extent()
+        # Frame row 0 is at data y=top; column 0 is at data x=left.
+        (x0, y0), (x1, y1) = self.get_transform().transform([(left, top), (right, bottom)])
+        if not (x1 > x0 and y0 > y1):
+            return None
+        axes = self.axes.bbox
+        if (x0 < axes.x0-1 or x1 > axes.x1+1 or y1 < axes.y0-1 or y0 > axes.y1+1):
+            return None  # Zoomed/panned: needs cropping and clipping.
+        column, row = round(x0), round(renderer.height-y0)
+        width, height = round(x1)-column, round(renderer.height-y1)-row
+        if (width < 1 or height < 1 or column < 0 or row < 0
+                or column+width > renderer.width or row+height > renderer.height):
+            return None
+        return column, row, width, height
+
+    def draw(self, renderer):
+        if not self.get_visible():
+            return
+        target = self._target(renderer) if isinstance(renderer, RendererAgg) else None
+        if target is None:
+            AxesImage.set_data(self, self._bgr[..., ::-1])
+            super().draw(renderer)
+            return
+        column, row, width, height = target
+        if self._scaled is None or self._scaled.shape[:2] != (height, width):
+            # Previews are already <=640 px wide. Bilinear is ~20x faster than
+            # INTER_AREA at these non-integer ratios, and smoother than nearest.
+            self._scaled = cv2.cvtColor(cv2.resize(self._bgr, (width, height), interpolation=cv2.INTER_LINEAR),
+                                        cv2.COLOR_BGR2RGBA)
+        np.asarray(renderer.buffer_rgba())[row:row+height, column:column+width] = self._scaled
+        self.stale = False
+
+
 class LiveViewer:
     def __init__(self, session, flash, gaze_overlay):
         import matplotlib.pyplot as plt
@@ -53,6 +122,8 @@ class LiveViewer:
         self.canvas = self.figure.canvas
         self.blit = bool(self.canvas.supports_blit)
         self.background = None
+        self.extents = {}
+        self.text_pixels = {}
         self.shapes = {}
         self.frame_keys = {}
         self.gaze_size = None
@@ -63,7 +134,8 @@ class LiveViewer:
         self.camera_axes = axes[:len(self.names)]
         self.images = []
         for name, ax in zip(self.names, self.camera_axes):
-            self.images.append(ax.imshow(np.zeros((360, 640, 3), np.uint8), interpolation="nearest"))
+            self.images.append(ax.add_image(CameraImage(ax, np.zeros((360, 640, 3), np.uint8))))
+            ax.set(xlim=(0, 640), ylim=(360, 0), aspect="equal")
             ax.set_title(name + " | waiting", fontsize=9)
             ax.axis("off")
         self.gaze_ax, self.eeg_ax = axes[-2:]
@@ -121,11 +193,29 @@ class LiveViewer:
 
     def _invalidate(self, _event=None):
         self.background = None
+        self.extents = {}
+        self.text_pixels = {}
 
     def _draw_artists(self):
-        for artist in self.artists:
-            if artist.get_visible():
+        # Rasterizing text costs far more than the images; titles and headings
+        # mostly repeat, so reuse their pixels until the string changes. Text is
+        # drawn first so a cached patch never covers another animated artist.
+        renderer = self.canvas.get_renderer()
+        for artist in sorted(self.artists, key=lambda artist: not isinstance(artist, Text)):
+            if not artist.get_visible():
+                continue
+            if not self.blit or not isinstance(artist, Text):
                 self.figure.draw_artist(artist)
+                continue
+            value = artist.get_text()
+            cached = self.text_pixels.get(artist)
+            if cached is not None and cached[0] == value:
+                self.canvas.restore_region(cached[1])
+                continue
+            self.figure.draw_artist(artist)
+            box = artist.get_window_extent(renderer).padded(2)
+            if box.width >= 1 and box.height >= 1:
+                self.text_pixels[artist] = (value, self.canvas.copy_from_bbox(box))
 
     def _on_draw(self, event):
         if event.canvas is not self.canvas:
@@ -136,15 +226,34 @@ class LiveViewer:
             self._invalidate()
         elif self.blit:
             self.background = self.canvas.copy_from_bbox(self.figure.bbox)
+            self.text_pixels = {}
             self._draw_artists()
+            self.extents = self._extents()
+
+    def _extents(self):
+        """Device pixels each animated artist covers, with antialiasing margin."""
+        renderer = self.canvas.get_renderer()
+        return {artist: (artist.axes.bbox if isinstance(artist, Line2D)
+                         else artist.get_window_extent(renderer)).padded(2)
+                for artist in self.artists}
 
     def draw(self):
         if not self.blit or self.background is None:
             self.canvas.draw()
-        else:
-            self.canvas.restore_region(self.background)
-            self._draw_artists()
-            self.canvas.blit(self.figure.bbox)
+            return
+        self.canvas.restore_region(self.background)
+        self._draw_artists()
+        # Tk copies every blitted pixel into its photo image, so send only the
+        # animated areas (and where changed text used to be), not the figure.
+        current = self._extents()
+        regions = {}
+        for artist, box in current.items():
+            previous = self.extents.get(artist)
+            box = Bbox.union([box, previous]) if previous is not None else box
+            regions[tuple(np.round(box.extents, 1))] = box
+        self.extents = current
+        for box in regions.values():
+            self.canvas.blit(box)
 
     def update(self):
         # Only the selected signal and gaze need sample copies. Stream names
@@ -165,12 +274,11 @@ class LiveViewer:
                 if name == "Neon_Scene":
                     bgr = self.gaze_overlay(bgr, source, size, gaze_samples)
                 h, w = bgr.shape[:2]
+                image.set_frame(bgr)
                 if self.shapes.get(name) != (w, h):
-                    image.set_extent((0, w, h, 0))
                     ax.set(xlim=(0, w), ylim=(h, 0))
                     self.shapes[name] = (w, h)
                     self._invalidate()
-                image.set_data(bgr[..., ::-1])
                 self.frame_keys[name] = key
             age = max(0, now-stamp)
             suffix = " | " + detail if detail.startswith("ERROR:") else ""
@@ -180,14 +288,13 @@ class LiveViewer:
             self.gaze_ax.set(xlim=(0, size[0]), ylim=(size[1], 0))
             self.gaze_size = size
             self._invalidate()
-        gaze = [v for t, v in gaze_samples if 0 <= now-t < 2 and len(v) >= 3
-                and np.isfinite(v[:3]).all() and v[2] > 0
-                and 0 <= v[0] < size[0] and 0 <= v[1] < size[1]]
-        if gaze:
-            data = np.asarray(gaze)
-            self.gaze_line.set_data(data[:, 0], data[:, 1])
-        else:
-            self.gaze_line.set_data([], [])
+        # Neon gaze arrives at ~200 Hz: filter the recent points as one array.
+        data = np.array([v[:3] for t, v in gaze_samples if 0 <= now-t < 2 and len(v) >= 3],
+                        dtype=float).reshape(-1, 3)
+        data = data[np.isfinite(data).all(axis=1)]
+        data = data[(data[:, 2] > 0) & (data[:, 0] >= 0) & (data[:, 0] < size[0])
+                    & (data[:, 1] >= 0) & (data[:, 1] < size[1])]
+        self.gaze_line.set_data(data[:, 0], data[:, 1])
         self.keys = sorted((key for key in labels if key != "Neon_Gaze"),
                            key=lambda key: ("EEG" not in labels[key].upper(), key))
         if self.selected not in self.keys:
@@ -248,13 +355,14 @@ class LiveViewer:
         while (not self.session.stop.is_set() and time.monotonic() < deadline
                and self.plt.fignum_exists(self.figure.number)):
             self.flash.tick()
-            now = time.monotonic()
-            if now >= next_refresh:
+            if time.monotonic() >= next_refresh:
                 self.update()
                 self.draw()
-                next_refresh = now + REFRESH_INTERVAL
-            # Service buttons and flashes between renders, without accumulating
-            # redraw jobs when a slow machine misses its refresh interval.
+                # A fixed cadence absorbs coarse GUI timer wakeups (about 16 ms
+                # on Windows) instead of adding them to every interval, but a
+                # slow render never queues catch-up redraws.
+                next_refresh = max(next_refresh+REFRESH_INTERVAL, time.monotonic()+MIN_EVENT_TIME)
+            # Service buttons and flashes between renders.
             self.canvas.start_event_loop(max(.001, min(.01, next_refresh-time.monotonic())))
 
     def close(self):

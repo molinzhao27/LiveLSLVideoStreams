@@ -3,6 +3,8 @@
 python scripts/benchmark_viewer.py --seconds 6 --output recordings/viewer-baseline.json
 Use --backend MacOSX (macOS) or --backend TkAgg (Windows) to include GUI costs.
 The default Agg backend measures rendering without opening a window.
+blit_megapixels_per_update is what TkAgg copies into Tk each refresh; on
+Windows that copy, not reported as update work, can dominate the frame time.
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
     from matplotlib.backend_bases import FigureCanvasBase
     import record_session as app
 
-    intervals, work = [], []
+    intervals, work, blitted = [], [], []
     previous = pending = None
     with tempfile.TemporaryDirectory(prefix="lsl_viewer_benchmark_") as folder:
         session = app.Session(app.parse_args([
@@ -50,9 +52,12 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
                 values = (25*np.sin((stamps-base)[:, None]*frequencies*2*np.pi)).tolist()
                 for label in labels:
                     session.preview_data(label, values, stamps)
+                # Neon gaze arrives near 200 Hz, one sample per LSL push.
+                for stamp in base + np.arange(sample*4//5, end*4//5) / 200:
+                    source = 1_700_000_000 + stamp-base
+                    session.preview_data("Neon_Gaze", [[320 + 100*np.sin(stamp-base), 180, 1, source]], [stamp])
                 sample = end
                 source = 1_700_000_000 + now-base
-                session.preview_data("Neon_Gaze", [[320 + 100*np.sin(now-base), 180, 1, source]], [now])
                 image = np.roll(frame, int((now-base)*60), axis=1)
                 for name in camera_names:
                     session.preview_frame(name, image, now, source)
@@ -61,6 +66,12 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
         original_snapshot = session.snapshot
         original_event_loop = FigureCanvasBase.start_event_loop
         original_close = plt.close
+
+        def counted_blit(canvas, bbox=None):
+            box = canvas.figure.bbox if bbox is None else bbox
+            if work:
+                blitted.append(box.width*box.height)
+            return original_blit(canvas, bbox)
 
         def timed_snapshot(*args, **kwargs):
             nonlocal previous, pending
@@ -93,11 +104,13 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
         probe = plt.figure()
         canvas_type = type(probe.canvas)
         original_event_loop = canvas_type.start_event_loop
+        original_blit = canvas_type.blit
         plt.close(probe)
         session.spawn("Benchmark feeds", publish)
         try:
             with patch.object(session, "snapshot", timed_snapshot), \
                     patch.object(canvas_type, "start_event_loop", timed_event_loop), \
+                    patch.object(canvas_type, "blit", counted_blit), \
                     patch.object(plt, "close", close_with_snapshot):
                 app.run_view(session, time.monotonic()+seconds)
         finally:
@@ -116,6 +129,7 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
         "update_work_p95_ms": float(np.percentile(work, 95)*1000),
         "update_interval_p95_ms": float(np.percentile(intervals, 95)*1000),
         "updates_per_second": float(1/np.median(intervals)),
+        "blit_megapixels_per_update": float(np.sum(blitted)/1e6/len(work)),
     }
 
 
