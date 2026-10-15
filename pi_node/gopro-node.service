@@ -1,0 +1,20 @@
+# Runs the camera node at boot and restarts it if it stops.
+# Install (see PI_NODE_SETUP.md): copy to /etc/systemd/system/, edit User, paths and --name, then
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gopro-node
+[Unit]
+Description=GoPro camera node (records the USB GoPro on this Pi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/LiveLSLVideoStreams
+ExecStart=/home/pi/LiveLSLVideoStreams/.venv/bin/python scripts/gopro_node.py --name cam1
+# SIGTERM lets the node close its files cleanly before power-off.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

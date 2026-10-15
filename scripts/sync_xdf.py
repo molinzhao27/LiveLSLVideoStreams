@@ -67,13 +67,19 @@ def _plans(root, manifest, headers):
                       "reports": reports, "count": 0, "first": None, "last": None,
                       "outside": 0, "footer": False, "last_raw": None}
 
+    appended = []
     for video in manifest.get("videos", []):
         if not video.get("frames", 0):
             continue
-        raw, _ = read_frame_times(raw_file(root, video["frame_times"]), video["frames"])
+        raw, rows = read_frame_times(raw_file(root, video["frame_times"]), video["frames"])
         corrected, report = corrected_timestamps(root, video["file"], raw)
         if report["mode"] != "measured_flash_correction":
             raise ValueError(f"Missing video calibration: {video['file']}; run calibrate_sync.py first")
+        if video.get("frame_clock_in_xdf") is False:
+            # Timed after recording (camera node or phone recording): add its frame clock.
+            appended.append({"name": video["name"] + "_Frames", "raw": raw, "corrected": corrected,
+                             "reports": [report], "video": video, "rows": rows})
+            continue
         register(video["name"] + "_Frames", raw, corrected, [report], clip=True)
         if video.get("camera_slot"):
             camera_clips.setdefault(video["camera_slot"], []).append((raw, corrected, report))
@@ -81,9 +87,48 @@ def _plans(root, manifest, headers):
         clips.sort(key=lambda c: c[0][0])
         register(slot + "_StreamFrames", np.concatenate([c[0] for c in clips]),
                  np.concatenate([c[1] for c in clips]), [c[2] for c in clips])
-    if not plans:
+    if not plans and not appended:
         raise ValueError("No recorded video streams to synchronize")
-    return plans
+    return plans, appended
+
+
+def _appended_chunks(sid, stream, report):
+    """Header, zero clock offset, samples and footer for a frame clock timed after recording."""
+    video = stream["video"]
+    pts = [row.get("camera_pts_seconds") or "nan" for row in stream["rows"]]
+    info = ET.Element("info")
+    for key, value in (("name", stream["name"]), ("type", "VideoFrameClock"), ("channel_count", "3"),
+                       ("nominal_srate", "0"), ("channel_format", "double64"),
+                       ("source_id", f"sync-export-{video['file']}"), ("created_at", "0")):
+        ET.SubElement(info, key).text = value
+    desc = ET.SubElement(info, "desc")
+    ET.SubElement(desc, "timestamp_policy").text = "Flash-corrected PC LSL clock; frame times assigned after recording"
+    node = ET.SubElement(desc, "video_sync_export")
+    ET.SubElement(node, "source_file").text = report["source"]
+    ET.SubElement(node, "video_file").text = video["file"]
+    ET.SubElement(node, "frame_times_file").text = video["frame_times"]
+    ET.SubElement(node, "calibration_json").text = json.dumps(stream["reports"])
+    ET.SubElement(node, "timing_json").text = json.dumps(video.get("timing", {}))
+    channels = ET.SubElement(desc, "channels")
+    for label, unit in (("frame_index", "count"), ("camera_pts_seconds", "s"), ("uncorrected_lsl_timestamp", "s")):
+        channel = ET.SubElement(channels, "channel")
+        ET.SubElement(channel, "label").text = label
+        ET.SubElement(channel, "unit").text = unit
+    stamps = np.asarray(stream["corrected"], dtype="<f8")
+    records = np.empty(len(stamps), dtype=[("flag", "u1"), ("ts", "<f8"), ("values", "<f8", (3,))])
+    records["flag"], records["ts"] = 8, stamps
+    records["values"] = np.column_stack([np.arange(len(stamps)), np.asarray(pts, dtype=float), stream["raw"]])
+    footer = ET.Element("info")
+    for key, value in (("first_timestamp", float(stamps[0])), ("last_timestamp", float(stamps[-1])),
+                       ("sample_count", len(stamps)),
+                       ("measured_srate", len(stamps)/(stamps[-1]-stamps[0]) if len(stamps) > 1 else 0.)):
+        ET.SubElement(footer, key).text = repr(value)
+    yield 2, _xml_content(sid, info)
+    yield 4, struct.pack("<Idd", sid, float(stamps[0]), 0.)
+    for start in range(0, len(records), 100000):
+        block = records[start:start+100000]
+        yield 3, struct.pack("<I", sid) + _varlen(len(block)) + block.tobytes()
+    yield 6, _xml_content(sid, footer)
 
 
 def _rewrite_samples(content, plan, header):
@@ -151,7 +196,7 @@ def export_synced_xdf(folder):
             if sid in headers:
                 raise ValueError("Duplicate XDF stream ID")
             headers[sid] = ET.fromstring(content[4:])
-    plans = _plans(root, manifest, headers)
+    plans, appended = _plans(root, manifest, headers)
     with source.open("rb") as file:
         source_hash = hashlib.file_digest(file, "sha256").hexdigest()
     report = {"source": source.relative_to(root).as_posix(), "source_sha256": source_hash,
@@ -222,6 +267,15 @@ def export_synced_xdf(folder):
                     plan["footer"] = True
                 payload = struct.pack("<H", tag)+content
                 file.write(_varlen(len(payload))+payload)
+            next_id = max(headers, default=0) + 1
+            for stream in appended:
+                for tag, content in _appended_chunks(next_id, stream, report):
+                    payload = struct.pack("<H", tag) + content
+                    file.write(_varlen(len(payload)) + payload)
+                report["streams"].append({"id": next_id, "name": stream["name"], "samples": len(stream["corrected"]),
+                                          "added": "frame clock timed after recording",
+                                          "video_calibrations": stream["reports"]})
+                next_id += 1
         for sid, plan in plans.items():
             if not plan["footer"] or (plan["clip"] and plan["count"] != len(plan["raw"])):
                 raise ValueError(f"{plan['name']}: missing frames or incomplete XDF footer")
@@ -240,7 +294,8 @@ def export_synced_xdf(folder):
     finally:
         temporary.unlink(missing_ok=True)
         temporary_report.unlink(missing_ok=True)
-    print(f"Saved {output}: corrected {len(plans)} video-frame streams; retained {len(headers)-len(plans)} other streams unchanged")
+    print(f"Saved {output}: corrected {len(plans)} video-frame streams; added {len(appended)}; "
+          f"retained {len(headers)-len(plans)} other streams unchanged")
     return output
 
 

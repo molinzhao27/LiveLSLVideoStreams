@@ -8,3 +8,5 @@ pupil-labs-realtime-api
 brainflow
 # For the combined video's LSL data panel, XDF inspection, and integration tests:
 pyxdf
+# Copying camera-node video into MP4 without re-encoding, and Neon scene checks:
+av

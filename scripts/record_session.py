@@ -32,6 +32,7 @@ from pylsl.util import TimeoutError as LslTimeoutError
 
 from xdf_writer import XdfWriter
 from neon_connection import DEFAULT_CONFIG, connect_neon, connection_settings
+from node_client import DEFAULT_NODES_CONFIG, NodeClient, NodeConflict, load_nodes, measure_offset
 
 
 def safe_name(value):
@@ -349,6 +350,12 @@ class Session:
 
     def _export_recording(self):
         """Best-effort derived files, after source files and manifest are saved."""
+        if self.manifest.get("gopro_transport") == "raspberry_pi_nodes":
+            # Camera videos are still on the nodes; exports run after ingest_nodes.py.
+            self.manifest["exports_deferred"] = "Run ingest_nodes.py to collect node videos and export"
+            print("Camera videos are on the Raspberry Pi nodes. Collect them and export with:\n"
+                  f'  python scripts/ingest_nodes.py "{self.path}"', flush=True)
+            return
         calibrated = False
         if self.manifest.get("sync_flashes") and any(v.get("frames", 0) for v in self.manifest["videos"]):
             try:
@@ -637,6 +644,125 @@ def gopro_worker(session, camera, index):
                 cleanup.callback(capture.release)
 
 
+def neon_offset_sample(estimate, pc_unix_minus_lsl):
+    """Phone-to-LSL clock offset from the quickest quarter of time-echo round trips."""
+    trips = np.asarray(estimate.roundtrip_duration_ms.measurements, dtype=float)
+    offsets = np.asarray(estimate.time_offset_ms.measurements, dtype=float)  # PC Unix - phone, ms
+    pc_minus_phone = float(np.median(offsets[trips <= np.percentile(trips, 25)])) / 1000
+    return [pc_minus_phone - pc_unix_minus_lsl, pc_minus_phone, pc_unix_minus_lsl,
+            float(trips.min()) / 1000, float(np.median(trips)) / 1000, float(len(trips))]
+
+
+def gopro_node_worker(session, node, index):
+    """Start a Pi node's recording, show its forwarded preview, and log its clock offset.
+
+    The node saves the camera stream itself. A preview or Wi-Fi failure here is
+    reported but never ends the session: the node keeps recording until Stop.
+    """
+    import cv2
+    args = session.args
+    name = f"GoPro_{index + 1}"
+    preview_port = args.node_preview_port + index
+    client = NodeClient(node["address"], node["port"])
+    entry = {"slot": name, "node": node["name"], "address": node["address"], "port": node["port"],
+             "preview_port": preview_port}
+    with session.lock:
+        session.manifest["gopro_nodes"].append(entry)
+    clock = session.outlet(name + "_NodeClock", "ClockOffset",
+                           [("laptop_minus_node", "s"), ("round_trip", "s")])
+    started = False
+
+    def ping_loop():
+        pinger = NodeClient(node["address"], node["port"], timeout=2)
+        final = False
+        while True:
+            try:
+                offset, trip, stamp = measure_offset(pinger, local_clock)
+                session.push(clock, [[offset, trip]], [stamp])
+            except Exception as exc:
+                session.set_status(name + " clock", f"Clock ping failed: {exc}")
+            if final:
+                return
+            # After Stop, take one last measurement to bracket the end of the recording.
+            final = session.stop.wait(10)
+
+    def status_loop():
+        poller = NodeClient(node["address"], node["port"], timeout=2)
+        while not session.stop.wait(2):
+            try:
+                state = poller.status().get("recording") or {}
+            except Exception as exc:
+                session.set_status(name + " node", f"Unreachable ({exc.__class__.__name__}); node keeps recording")
+                continue
+            session.set_status(name + " node", f"{state.get('fps', 0):.0f} fps saved on node, "
+                               f"{state.get('bytes', 0)/1e9:.2f} GB, last data {state.get('last_data_age_s', '?')} s ago")
+
+    try:
+        session.set_status(name, f"Starting node {node['name']} ({node['address']})")
+        while not session.stop.is_set():
+            try:
+                reply = client.start(session.path.name, name, preview_port)
+                break
+            except NodeConflict as exc:
+                # An earlier session's Stop never reached this node. That session is
+                # over, so finish its recording (kept on the node) and start this one.
+                previous = client.stop()
+                with session.lock:
+                    entry["stopped_previous_recording"] = previous
+                session.set_status(name, f"Stopped a recording left from an earlier session ({exc})")
+            except Exception as exc:
+                session.set_status(name, f"Waiting for node {node['name']}: {exc.__class__.__name__}")
+                session.stop.wait(3)
+        else:
+            return
+        started = True
+        recording = reply.get("recording", {})
+        with session.lock:
+            entry.update({"recording_id": recording.get("recording_id"), "camera": reply.get("camera"),
+                          "lsl_stream": f"GoProNode_{node['name']}_Frames", "node_lsl": reply.get("lsl")})
+        session.save_manifest()
+        session.spawn(name + " clock", ping_loop)
+        session.spawn(name + " node status", status_loop)
+        url = (f"udp://@0.0.0.0:{preview_port}?overrun_nonfatal=1&fifo_size=1000000&timeout=3000000")
+        while not session.stop.is_set():
+            capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000])
+            try:
+                last = time.monotonic()
+                while capture.isOpened() and not session.stop.is_set():
+                    if not capture.grab():
+                        if time.monotonic() - last > args.stall_timeout:
+                            break
+                        session.stop.wait(.01)
+                        continue
+                    stamp = local_clock()
+                    ok, frame = capture.retrieve()
+                    if ok:
+                        session.preview_frame(name, frame, stamp)
+                        session.camera_ready(name)
+                        last = time.monotonic()
+                        session.set_status(name, "Preview (recording on node)")
+            finally:
+                capture.release()
+            if not session.stop.is_set():
+                session.set_status(name, "Preview stalled; node keeps recording. Reconnecting...")
+                session.stop.wait(2)
+    finally:
+        if started:
+            for attempt in range(3):
+                try:
+                    summary = client.stop()
+                    with session.lock:
+                        entry["stopped"] = summary
+                    break
+                except Exception as exc:
+                    if attempt == 2:
+                        session.fail(name + " node stop", f"{exc}; the node may still be recording")
+                    else:
+                        time.sleep(2)
+            session.save_manifest()
+
+
 def neon_worker(session):
     args = session.args
     session.set_status("Neon connection", f"Connecting to {args.neon_address}:{args.neon_port}"
@@ -665,6 +791,23 @@ def neon_worker(session):
             last = time.monotonic()
             session.set_status("Neon gaze", "Recording")
 
+    def offset_loop():
+        # Phone-to-PC clock checks let neon_sync.py place the Companion's own
+        # recording on this session's LSL clock after the session.
+        while not (session.stop.is_set() or local_stop.is_set()):
+            try:
+                estimate = device.estimate_time_offset(number_of_measurements=40)
+            except Exception as exc:
+                session.set_status("Neon clock", f"Offset check failed: {exc}")
+            else:
+                if estimate is None:
+                    session.set_status("Neon clock", "Companion app does not support offset checks")
+                    return
+                values = neon_offset_sample(estimate, time.time() - local_clock())
+                session.push(offset_stream, [values], [local_clock()])
+                session.set_status("Neon clock", f"Offset checked (round trip {values[3]*1000:.0f} ms)")
+            session.stop.wait(args.neon_offset_interval)
+
     def event_loop():
         while not (session.stop.is_set() or local_stop.is_set()) or not session.neon_events.empty():
             try:
@@ -684,6 +827,9 @@ def neon_worker(session):
         gaze_stream = session.outlet("Neon_Gaze", "Gaze", [
             ("gaze_x", "pixels"), ("gaze_y", "pixels"), ("worn", "bool"),
             ("source_unix_seconds", "s")])
+        offset_stream = session.outlet("Neon_ClockOffset", "ClockOffset", [
+            ("lsl_minus_phone", "s"), ("pc_unix_minus_phone", "s"), ("pc_unix_minus_lsl", "s"),
+            ("round_trip_min", "s"), ("round_trip_median", "s"), ("measurements", "count")])
         if not args.no_neon_recording:
             recording_id = device.recording_start()
             with session.lock:
@@ -691,6 +837,7 @@ def neon_worker(session):
             session.save_manifest()
         children.append(session.spawn("Neon gaze", gaze_loop))
         children.append(session.spawn("Neon events", event_loop))
+        children.append(session.spawn("Neon clock", offset_loop))
         last = time.monotonic()
         while not session.stop.is_set():
             frame = device.receive_scene_video_frame(timeout_seconds=.2)
@@ -834,7 +981,13 @@ def external_lsl_worker(session):
                 break
             if info.source_id().startswith(f"molin-{session.path.name}-"):
                 continue
-            if session.args.lsl_name and not any(n.lower() in info.name().lower() for n in session.args.lsl_name):
+            node_stream = info.source_id().startswith("gopro-node-")
+            if node_stream and session.path.name not in info.source_id():
+                continue  # another session's node recording
+            if not node_stream and session.args.no_external_lsl:
+                continue
+            if (session.args.lsl_name and not node_stream
+                    and not any(n.lower() in info.name().lower() for n in session.args.lsl_name)):
                 continue
             key = info.uid()
             if key not in consumers:
@@ -975,6 +1128,8 @@ def parse_args(argv=None):
     parser.add_argument("--label", default="session")
     parser.add_argument("--gopro-count", type=int, default=4, help="expected camera count and number of preview slots")
     parser.add_argument("--no-gopro", action="store_true")
+    parser.add_argument("--gopro-nodes", nargs="?", type=Path, const=DEFAULT_NODES_CONFIG,
+                        help="use Raspberry Pi camera nodes listed in this JSON (default gopro_nodes.json) instead of USB GoPros")
     parser.add_argument("--base-port", type=int, default=8554)
     parser.add_argument("--resolution", type=int, help="GoPro webcam resolution code")
     parser.add_argument("--gopro-fps", type=float, default=30, help="MP4 playback rate; actual frame times are saved separately")
@@ -989,6 +1144,8 @@ def parse_args(argv=None):
     parser.add_argument("--no-neon", action="store_true")
     parser.add_argument("--no-neon-recording", action="store_true", help="save locally without starting/stopping a Companion recording")
     parser.add_argument("--record-gaze-overlay", action="store_true", help="also save Neon_Scene_Gaze.mp4 with the red gaze circle")
+    parser.add_argument("--neon-offset-interval", type=float, default=60,
+                        help="seconds between Neon phone-clock offset checks saved for neon_sync.py")
     parser.add_argument("--cyton-port", help="connect directly through BrainFlow, e.g. COM3; otherwise consume existing EEG LSL")
     parser.add_argument("--board-id", type=int, default=0, help="BrainFlow board ID: 0 Cyton, 2 Cyton Daisy")
     parser.add_argument("--no-external-lsl", action="store_true", help="do not record streams from other applications")
@@ -1006,7 +1163,12 @@ def parse_args(argv=None):
         parser.error("--gopro-count must be between 1 and 16")
     if args.duration < 0 or not math.isfinite(args.duration):
         parser.error("--duration must be finite and nonnegative")
-    for name in ("gopro_fps", "neon_fps", "window", "discovery_timeout", "stall_timeout"):
+    if args.gopro_nodes is not None:
+        try:
+            args.node_list, args.node_preview_port = load_nodes(args.gopro_nodes)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--gopro-nodes: {exc}")
+    for name in ("gopro_fps", "neon_fps", "window", "discovery_timeout", "stall_timeout", "neon_offset_interval"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and positive")
     if not 1 <= args.base_port <= 65536 - args.gopro_count or not 1 <= args.neon_port <= 65535:
@@ -1041,7 +1203,8 @@ def main(argv=None):
             session.gopro_targets = {f"GoPro_{i+1}" for i in range(args.gopro_count)}
             session.spawn("Simulation", simulation_worker, session)
         else:
-            if not args.no_external_lsl:
+            # Node frame clocks arrive over LSL; record them even when other streams are excluded.
+            if not args.no_external_lsl or args.gopro_nodes is not None:
                 session.spawn("External LSL", external_lsl_worker, session)
             if args.cyton_port:
                 session.spawn("Cyton", cyton_worker, session)
@@ -1049,7 +1212,14 @@ def main(argv=None):
                 session.set_status("Cyton", "Waiting for EEG LSL from OpenBCI GUI")
             if not args.no_neon:
                 session.spawn("Neon", neon_worker, session)
-            if not args.no_gopro:
+            if args.gopro_nodes is not None:
+                session.gopro_targets = {f"GoPro_{i+1}" for i in range(len(args.node_list))}
+                with session.lock:
+                    session.manifest["gopro_transport"] = "raspberry_pi_nodes"
+                    session.manifest["gopro_nodes"] = []
+                for i, node in enumerate(args.node_list):
+                    session.spawn(f"GoPro_{i+1}", gopro_node_worker, session, node, i)
+            elif not args.no_gopro:
                 from gopro_control import discover_usb_cameras
                 cameras = sorted(discover_usb_cameras(), key=lambda c: (str(c.info.get("serial_number", "")), c.base_url))
                 session.gopro_targets = {f"GoPro_{i+1}" for i in range(len(cameras))}

@@ -22,6 +22,31 @@ def read_streams(path):
     return {s["info"]["name"][0]: s for s in streams}
 
 
+class NodeAndNeonClockTests(unittest.TestCase):
+    def test_neon_offset_uses_fastest_round_trips_and_maps_phone_to_lsl(self):
+        estimate = MagicMock()
+        # PC Unix minus phone, in ms; slow round trips carry asymmetric delay.
+        estimate.time_offset_ms.measurements = [250, 250, 251, 249, 280, 300]
+        estimate.roundtrip_duration_ms.measurements = [4, 4, 5, 5, 60, 90]
+        values = app.neon_offset_sample(estimate, pc_unix_minus_lsl=1000.)
+        self.assertAlmostEqual(values[1], .25)
+        self.assertAlmostEqual(values[0], .25 - 1000.)  # lsl = phone + values[0]
+        self.assertEqual(values[3], .004)
+        self.assertEqual(values[5], 6)
+
+    def test_gopro_nodes_config_is_validated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "nodes.json"
+            config.write_text(json.dumps({"preview_base_port": 9000, "nodes": [
+                {"name": "cam1", "address": "192.168.50.11"}, {"name": "cam2", "address": "192.168.50.12", "port": 8100}]}))
+            args = app.parse_args(["--gopro-nodes", str(config)])
+            self.assertEqual([n["port"] for n in args.node_list], [8000, 8100])
+            self.assertEqual(args.node_preview_port, 9000)
+            config.write_text(json.dumps({"nodes": [{"name": "cam1", "address": "a"}, {"name": "cam1", "address": "b"}]}))
+            with self.assertRaises(SystemExit):
+                app.parse_args(["--gopro-nodes", str(config)])
+
+
 class RecordingTests(unittest.TestCase):
     def test_failed_session_startup_closes_xdf(self):
         with tempfile.TemporaryDirectory() as folder:

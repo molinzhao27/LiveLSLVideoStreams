@@ -87,6 +87,36 @@ class SyncXdfTests(unittest.TestCase):
                 np.testing.assert_allclose(stream["time_stamps"], target, rtol=0, atol=1e-12)
             self.assertEqual(export_synced_xdf(root).name, "sync_streams_2.xdf")
 
+    def test_videos_timed_after_recording_get_an_added_frame_clock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = self.make_session(root)
+            manifest = json.loads((root/"session.json").read_text())
+            raw = target+.21
+            with (root/"GoPro_2_n1.frames.csv").open("w", newline="") as file:
+                rows = csv.writer(file)
+                rows.writerow(["frame_index", "lsl_timestamp", "source_unix_seconds", "camera_pts_seconds"])
+                rows.writerows((i, t, "", 10+i/30) for i, t in enumerate(raw))
+            manifest["videos"].append({"name": "GoPro_2_n1", "file": "GoPro_2_n1.mp4", "frame_times": "GoPro_2_n1.frames.csv",
+                                       "frames": 6, "fps": 30, "camera_slot": "GoPro_2", "frame_clock_in_xdf": False,
+                                       "timing": {"clock_source": "test"}})
+            (root/"session.json").write_text(json.dumps(manifest))
+            calibration = json.loads((root/"sync_calibration.json").read_text())
+            calibration["videos"]["GoPro_2_n1.mp4"] = {"model": "constant", "anchors": [
+                {"frame_index": i, "reference_lsl": target[i]} for i in (1, 4)]}
+            (root/"sync_calibration.json").write_text(json.dumps(calibration))
+            before, _ = pyxdf.load_xdf(str(root/"streams.xdf"), synchronize_clocks=False, dejitter_timestamps=False)
+            output = export_synced_xdf(root)
+            synced, _ = pyxdf.load_xdf(str(output), synchronize_clocks=False, dejitter_timestamps=False)
+            self.assertEqual(len(synced), len(before)+1)
+            added = next(s for s in synced if s["info"]["name"] == ["GoPro_2_n1_Frames"])
+            np.testing.assert_allclose(added["time_stamps"], target, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(added["time_series"][:, 0], np.arange(6))
+            np.testing.assert_allclose(added["time_series"][:, 1], 10+np.arange(6)/30)
+            np.testing.assert_allclose(added["time_series"][:, 2], raw)
+            report = json.loads(output.with_suffix(".json").read_text())
+            self.assertIn("added", next(s for s in report["streams"] if s["name"] == "GoPro_2_n1_Frames"))
+
     def test_missing_calibration_does_not_create_output(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

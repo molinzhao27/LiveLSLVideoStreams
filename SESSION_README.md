@@ -322,6 +322,61 @@ on Windows, use `--backend TkAgg`. The benchmark supplies five camera previews,
 twelve eight-channel numeric streams at 250 Hz, and 200 Hz gaze.
 `blit_megapixels_per_update` is the area sent to the window per refresh.
 
+## Raspberry Pi camera nodes
+
+`--gopro-nodes [CONFIG]` (used by **Start Recording (Camera Nodes).bat**) replaces
+USB GoPro discovery with the Raspberry Pi nodes listed in `gopro_nodes.json`.
+Each node records its GoPro locally for the whole session; the laptop shows the
+forwarded preview, records the nodes' LSL frame clocks and its own HTTP clock
+pings (`GoPro_<n>_NodeClock`), and stops the nodes on Stop. **GoPros: START ALL /
+STOP ALL** still add their markers and clip intervals, but node cameras record
+continuously. Automatic exports wait until `ingest_nodes.py` (**Collect Camera
+Videos.bat**) has collected the videos; it then runs calibration, the synced XDF
+and the combined video. In the synced XDF, node frame clocks are added as new
+`GoPro_<n>_<node>_Frames` streams, because their timing was assigned after
+recording; every original chunk is still copied unchanged. Setup and timing
+details: [PI_NODE_SETUP.md](PI_NODE_SETUP.md).
+
+## Neon phone recording, synced after the session
+
+The patient can carry the Neon glasses and the Companion phone on Wi-Fi. The live
+scene and gaze stream to the laptop as before, but a busy or moving Wi-Fi link
+can drop samples there; the Companion's own recording is complete. While Neon
+is connected, the recorder checks the phone-to-PC clock offset every 60 s
+(`--neon-offset-interval`) with Pupil Labs' time-echo protocol and saves it as
+`Neon_ClockOffset`. After the session, export the recording (Pupil Cloud
+"Timeseries Data + Scene Video", a Neon Player export, or the native folder
+copied off the phone from `Documents/Neon Export`) and run:
+
+```powershell
+python scripts/neon_sync.py recordings/SESSION_FOLDER "D:/neon/2026-10-15_10-00-00-1a2b3c4d"
+python scripts/neon_sync.py --latest "D:/neon/..."      # newest session
+```
+
+or drag the Neon folder onto **Sync Neon Recording.bat**. Outputs go to
+`neon_companion/` in the session (numbered if it already exists): every CSV with
+an added `... [lsl s]` column after each `... [ns]` timestamp, `.lsl.csv` tables
+for native `.time` files, `Neon_Companion_Scene.frames.csv` for the scene video,
+and `neon_sync.json`. Phone times are mapped with the drift trend plus a running
+median of the offset checks, so hours of phone clock drift are followed. Sessions
+recorded before this feature fall back to the minimum delay of the live gaze
+stream, which includes the smallest Wi-Fi delay (a few ms). Two independent
+checks are reported: live gaze must not appear to arrive before the phone
+measured it, and events sent to the phone should land slightly after their XDF
+markers (the phone stamps events on receipt). Original files are never changed.
+
+`--register-scene` also copies the phone's scene video into `raw/` as
+`Neon_Companion_Scene.mp4` after confirming its frame count matches the
+timestamps, so calibration and the combined video can use it. Run it **before**
+calibration, i.e. before **Collect Camera Videos.bat** in node mode, because an
+existing `sync_calibration.json` is never replaced automatically. Pupil Cloud
+scene videos begin with gray filler frames before the scene camera started;
+they keep their own timestamps.
+
+The phone runs about 4 hours at 200 Hz on battery. For longer sessions, power it
+during recording through a USB-C hub with power delivery (see Pupil Labs' "Using
+a USB hub" page) and a small power bank in the pouch.
+
 ## Saved files and timing
 
 Each run creates a unique timestamped folder under `recordings/`. Source files

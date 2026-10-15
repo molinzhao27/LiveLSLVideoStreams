@@ -13,6 +13,12 @@ PowerShell and starts the live view with the saved Neon gaze overlay enabled.
 Point every camera at the same screen and press **SYNC FLASH** while recording.
 Press **Stop** in the live view and wait for calibration and exports to finish.
 
+**Wireless cameras:** with a Raspberry Pi recording each GoPro, double-click
+**Start Recording (Camera Nodes).bat** instead, and **Collect Camera Videos.bat**
+after Stop. Setup, wiring and network: [PI_NODE_SETUP.md](PI_NODE_SETUP.md).
+To put the Neon phone's own full recording on the session clock afterwards,
+drag its folder onto **Sync Neon Recording.bat** (see SESSION_README.md).
+
 New sessions save under **LiveLSLVideoStreams/recordings/**. Existing recordings
 in the parent folder remain there. The app accepts `--out-dir` to use another
 destination. Launch this folder's batch file to use this packaged copy.
@@ -22,8 +28,14 @@ destination. Launch this folder's batch file to use this packaged copy.
 ```text
 LiveLSLVideoStreams/
   Start Recording.bat
+  Start Recording (Camera Nodes).bat
+  Collect Camera Videos.bat
+  Sync Neon Recording.bat
   Check Neon Connection.bat
   neon_connection.json
+  gopro_nodes.json               Raspberry Pi camera node addresses
+  pi_node/                       Pi service file and requirements
+  docs/                          data_flow.pptx, hardware shopping list
   scripts/                       Python code and tests/
   recordings/
     YYYY-MM-DD_HH-MM-SS_..._session/
@@ -32,10 +44,12 @@ LiveLSLVideoStreams/
       sync_streams.xdf
       sync_streams.json
       sync_diagnostics/          Flash traces and sync_calibration.json
+      neon_companion/            Neon phone recording on the session clock (neon_sync.py)
       raw/
         session.json
         streams.xdf
         GoPro_*.mp4
+        nodes/                   Camera node recordings, copied unchanged
         Neon_Scene.mp4
         Neon_Scene_Gaze.mp4
         *.frames.csv
@@ -98,6 +112,11 @@ stays next to the launchers.
   flash calibration, corrected frame timing, XDF export, and split-screen export.
 - `lsl_video_panel.py`: recorded EEG, accelerometer, and gaze charts synchronized
   to combined-video playback using recorded clocks and Neon scene anchors.
+- `gopro_node.py`, `ts_frames.py`: Raspberry Pi camera node (runs on the Pi) and its
+  MPEG-TS frame indexer. `node_client.py`: the laptop side of the node API.
+- `ingest_nodes.py`: collect node recordings, remux without re-encoding, put frames
+  on the session clock, then export. `clock_fit.py`: robust clock-offset smoothing.
+- `neon_sync.py`: map the Neon Companion's own recording onto the session clock.
 - `view_xdf.py`, `stream_lsl_plot.py`, `event_button.py`: inspection and standalone utilities.
 - `scripts/tests/`: automated checks for recording, calibration, video export, and XDF preservation.
 

@@ -43,6 +43,18 @@ def calibration_path(folder):
     return organized
 
 
+def update_manifest(folder, change):
+    """Apply change(manifest) to raw/session.json under the session lock, atomically."""
+    path = manifest_path(folder)
+    with session_lock(session_root(folder)):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        change(manifest)
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        temporary.replace(path)
+        return manifest
+
+
 def _linked(path):
     # Windows reparse points include junctions; compatible with Python 3.11.
     return path.is_symlink() or (path.exists() and bool(
