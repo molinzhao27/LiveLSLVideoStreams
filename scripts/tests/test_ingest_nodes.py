@@ -143,6 +143,183 @@ class IngestNodesTests(unittest.TestCase):
         self.assertEqual(len(manifest["node_ingest_failures"]), 1)
         self.assertFalse((root / "raw" / "GoPro_1_n1.mp4").exists())
 
+    def test_long_segment_envelope_rejects_multi_second_usb_buffering_surge(self):
+        from ingest_nodes import node_times
+        from ts_frames import PTS_HZ
+        rng = np.random.default_rng(3)
+        n = 3600  # 120 s at 30 fps
+        ticks = np.arange(n, dtype=np.int64) * (PTS_HZ // 30)
+        true_sec = ticks / PTS_HZ
+        true_node = 50.0 + true_sec * (1.0 + 20e-6)  # 20 ppm GoPro-to-Pi drift
+        arrival = true_node + np.abs(rng.normal(0, 0.002, n))
+        # Ensure at least one low-jitter packet per 15 s block, plus a 10 s +25 ms USB surge.
+        arrival[::20] = true_node[::20]
+        arrival[1500:1800] += 0.025
+        mapped, _ = node_times(ticks, arrival)
+        self.assertLess(np.abs(mapped - true_node).max(), 0.002)
+
+    def test_standard_sender_clock_lsl_offsets_and_spikes_map_cleanly(self):
+        clip = make_ts(self.root / "c.ts", frames=60)
+        frames, ideal = node_recording(self.root / "sd" / "session_n1", [clip])
+        root = self.root / "std_session"
+        raw = root / "raw"
+        raw.mkdir(parents=True)
+        manifest = {"finished": "test", "videos": [], "gopro_recordings": [], "gopro_nodes": [
+            {"slot": "GoPro_1", "node": "n1", "address": "127.0.0.1", "recording_id": "session_n1"}]}
+        nt = np.arange(ideal[0] - 5, ideal[-1] + 5, 2.0)
+        offsets = laptop_minus_node(nt)
+        offsets[len(offsets) // 2] += 0.05  # Wi-Fi spike
+        with XdfWriter(raw / "streams.xdf") as writer:
+            header = ("<info><name>GoProNode_n1_Frames</name><type>VideoFrameClock</type><channel_count>2</channel_count>"
+                      "<nominal_srate>0</nominal_srate><channel_format>double64</channel_format>"
+                      "<source_id>gopro-node-n1-session_n1</source_id></info>")
+            sid = writer.add_stream(header, "double64", 2)
+            for t, off in zip(nt, offsets):
+                # Standard XDF convention: collection_time is on sender/node clock `t`.
+                writer.write_clock_offset(sid, t, off)
+            writer.write_samples(sid, nt, np.zeros((len(nt), 2)))
+        (raw / "session.json").write_text(json.dumps(manifest))
+        results, failures = ingest_session(root, from_dir=self.root / "sd", export=False)
+        self.assertEqual(failures, [])
+        rows = frame_table(root, results[0])
+        stamps = np.array([float(r["lsl_timestamp"]) for r in rows])
+        expected = ideal + laptop_minus_node(ideal)
+        self.assertLess(np.abs(stamps - expected).max(), 0.001)
+        arrivals = np.array([float(r["arrival_lsl_timestamp"]) for r in rows])
+        self.assertTrue(np.isfinite(arrivals).all())
+
+    def test_per_node_led_ingest_calibrates_and_exports_without_screen_flash(self):
+        import av
+        import pyxdf
+        # Build a 12 s (360-frame) MPEG-TS clip with a tiny 14x14 red LED dot in the top-left corner
+        # blinking in two distinct bursts (exposure delay 0.20 s on node clock).
+        fps, n_frames = 30, 360
+        ts_path = self.root / "led_clip.ts"
+        start_node = 10.0
+        exposure_delay = 0.20  # camera arrival is 200 ms after photon emission
+        burst1_on = [11.0, 11.42, 11.90]
+        burst1_off = [11.18, 11.72, 12.14]
+        burst2_on = [17.0, 17.42, 17.90]
+        burst2_off = [17.18, 17.72, 18.14]
+        with av.open(str(ts_path), "w", format="mpegts") as container:
+            codec = "libx264" if "libx264" in av.codecs_available else "mpeg4"
+            opts = {"g": "15", "bf": "0"} | ({"preset": "ultrafast", "tune": "zerolatency"} if codec == "libx264" else {})
+            stream = container.add_stream(codec, rate=fps, options=opts)
+            stream.width, stream.height, stream.pix_fmt = 320, 180, "yuv420p"
+            for i in range(n_frames):
+                # Node arrival time of frame i is start_node + i/fps + exposure_delay,
+                # so its true photon exposure time on the node clock is start_node + i/fps.
+                t_exp = start_node + i / fps
+                level = 20.0
+                for ons, offs in ((burst1_on, burst1_off), (burst2_on, burst2_off)):
+                    for on_t, off_t in zip(ons, offs):
+                        level += 230.0 * float(np.clip((t_exp - on_t) * fps + 0.5, 0, 1)
+                                               * np.clip((off_t - t_exp) * fps + 0.5, 0, 1))
+                img = np.full((180, 320, 3), 30, dtype=np.uint8)
+                # Tiny red LED dot (14x14 px) in top-left corner (RGB: R high, G/B low).
+                img[6:20, 6:20, 0] = int(round(np.clip(level, 0, 255)))
+                img[6:20, 6:20, 1] = 20
+                img[6:20, 6:20, 2] = 20
+                frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+                frame.pts = i
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+
+        node_dir = self.root / "sd" / "session_n1"
+        node_dir.mkdir(parents=True)
+        (node_dir / "stream_0001.ts").write_bytes(ts_path.read_bytes())
+        frames, stats = index_files([node_dir / "stream_0001.ts"])
+        with (node_dir / "frames.csv").open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["frame_index", "pts_ticks", "arrival_node_clock", "byte_offset", "segment", "keyframe"])
+            for k, f in enumerate(frames):
+                arrival = start_node + k / fps + exposure_delay
+                writer.writerow([k, f.pts, f"{arrival:.9f}", f.offset, 1, int(f.keyframe)])
+        led_flashes = []
+        for bid, ons, offs, trig in (("n1_1", burst1_on, burst1_off, "start"), ("n1_2", burst2_on, burst2_off, "periodic")):
+            for i, (on_t, off_t) in enumerate(zip(ons, offs), 1):
+                led_flashes.append({"burst": bid, "phase": f"ON_{i}", "node_clock": on_t, "trigger": trig, "gpio": 17})
+                led_flashes.append({"burst": bid, "phase": f"OFF_{i}", "node_clock": off_t, "trigger": trig, "gpio": 17})
+        (node_dir / "node.json").write_text(json.dumps({
+            "recording_id": "session_n1", "complete": True, "camera": {"label": "simulated"},
+            "stream_stats": stats, "led": {"enabled": True, "gpio": 17, "backend": "simulated"},
+            "led_flashes": led_flashes, "segments": [{"file": "stream_0001.ts"}],
+        }))
+
+        # Create session with ZERO screen flashes + Neon_Scene synced via Neon_ClockOffset.
+        root = self.root / "led_session"
+        raw = root / "raw"
+        raw.mkdir(parents=True)
+        nt = np.arange(start_node - 2, start_node + 15, 2.0)
+        lsl_start = float(start_node + laptop_minus_node(start_node))
+        phone0 = 1_790_000_000.0
+        neon_phone = phone0 + np.arange(60) / 10.0
+        neon_lsl = lsl_start + np.arange(60) / 10.0
+        neon_video = raw / "Neon_Scene.mp4"
+        vw = cv2.VideoWriter(str(neon_video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (64, 48))
+        for _ in range(60):
+            vw.write(np.full((48, 64, 3), 40, np.uint8))
+        vw.release()
+        with (raw / "Neon_Scene.frames.csv").open("w", newline="") as file:
+            w = csv.writer(file)
+            w.writerow(["frame_index", "lsl_timestamp", "source_unix_seconds"])
+            for i, (lt, pt) in enumerate(zip(neon_lsl + 0.08, neon_phone)):
+                w.writerow([i, f"{lt:.9f}", f"{pt:.9f}"])
+        with XdfWriter(raw / "streams.xdf") as writer:
+            h_node = ("<info><name>GoProNode_n1_Frames</name><type>VideoFrameClock</type><channel_count>2</channel_count>"
+                      "<nominal_srate>0</nominal_srate><channel_format>double64</channel_format>"
+                      "<source_id>gopro-node-n1-session_n1</source_id></info>")
+            sid = writer.add_stream(h_node, "double64", 2)
+            for t in nt:
+                writer.write_clock_offset(sid, t, laptop_minus_node(t))
+            writer.write_samples(sid, nt, np.zeros((len(nt), 2)))
+
+            h_neon = ("<info><name>Neon_Scene_Frames</name><type>VideoFrameClock</type><channel_count>2</channel_count>"
+                      "<nominal_srate>0</nominal_srate><channel_format>double64</channel_format>"
+                      "<source_id>neon-scene</source_id></info>")
+            nsid = writer.add_stream(h_neon, "double64", 2)
+            writer.write_clock_offset(nsid, float(neon_lsl[0]), 0.0)
+            writer.write_samples(nsid, neon_lsl + 0.08, np.column_stack([np.arange(60), neon_phone]))
+
+            labels = ["lsl_minus_phone", "pc_unix_minus_phone", "pc_unix_minus_lsl", "round_trip_min", "round_trip_median", "measurements"]
+            ch = "".join(f"<channel><label>{l}</label></channel>" for l in labels)
+            h_off = (f"<info><name>Neon_ClockOffset</name><type>ClockOffset</type><channel_count>6</channel_count>"
+                     f"<nominal_srate>0</nominal_srate><channel_format>double64</channel_format><desc><channels>{ch}</channels></desc></info>")
+            osid = writer.add_stream(h_off, "double64", 6)
+            cp = phone0 + np.array([0.0, 3.0, 6.0])
+            cl = lsl_start + np.array([0.0, 3.0, 6.0])
+            off = cl - cp
+            writer.write_samples(osid, cl, np.column_stack([off, off, np.zeros(3), np.full(3, 0.004), np.full(3, 0.005), np.full(3, 40.0)]))
+
+        manifest = {
+            "finished": "test", "sync_flashes": [],
+            "videos": [{"name": "Neon_Scene", "file": "Neon_Scene.mp4", "frame_times": "Neon_Scene.frames.csv", "frames": 60, "fps": 10}],
+            "gopro_recordings": [],
+            "gopro_nodes": [{"slot": "GoPro_1", "node": "n1", "address": "127.0.0.1", "recording_id": "session_n1"}],
+        }
+        (raw / "session.json").write_text(json.dumps(manifest))
+
+        # Full automatic ingest + LED calibration + synced XDF + combined MP4 with NO screen flash!
+        results, failures = ingest_session(root, from_dir=self.root / "sd", export=True)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(results), 1)
+        cal = json.loads((root / "sync_diagnostics" / "sync_calibration.json").read_text())
+        gp = cal["videos"]["GoPro_1_n1.mp4"]
+        self.assertEqual(gp["flash_source"], "node_led")
+        self.assertEqual(gp["model"], "piecewise_bursts")
+        self.assertEqual(gp["bursts_calibrated"], 2)
+        self.assertAlmostEqual(gp["validation"]["offset_ms"], -exposure_delay * 1000, delta=6.0)
+        self.assertEqual(cal["videos"]["Neon_Scene.mp4"]["model"], "clock_only")
+        self.assertEqual(cal["videos"]["Neon_Scene.mp4"]["clock"], "neon_phone_clock")
+        self.assertTrue((root / "sync_streams.xdf").exists())
+        self.assertTrue((root / "combined.mp4").exists())
+        synced, _ = pyxdf.load_xdf(str(root / "sync_streams.xdf"), synchronize_clocks=False, dejitter_timestamps=False)
+        gp_stream = next(s for s in synced if s["info"]["name"] == ["GoPro_1_n1_Frames"])
+        expected_first = start_node + laptop_minus_node(start_node)
+        self.assertAlmostEqual(float(gp_stream["time_stamps"][0]), expected_first, delta=0.008)
+
 
 class NodeModeSessionTests(unittest.TestCase):
     """Recorder in node mode against a real node over HTTP/UDP, then ingest by download."""

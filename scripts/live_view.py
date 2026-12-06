@@ -165,9 +165,11 @@ class LiveViewer:
             button = Button(ax, label, useblit=False)
             button.on_clicked(lambda _event, action=action: self._action(action))
             self.buttons.append(button)
+        node_mode = session.manifest.get("gopro_transport") == "raspberry_pi_nodes"
+        sync_button = ("BLINK NODE LEDS", session.blink_nodes) if node_mode else ("SYNC FLASH", flash.start)
         for i, (label, action) in enumerate([
                 ("GoPros: START ALL", session.start_gopros), ("GoPros: STOP ALL", session.stop_gopros),
-                ("SYNC FLASH", flash.start)]):
+                sync_button]):
             ax = self.figure.add_axes([.14+i*.25, .09, .23, .045])
             button = Button(ax, label, useblit=False)
             button.on_clicked(lambda _event, action=action: self._action(action))

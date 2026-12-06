@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from clock_fit import drift_ppm, smooth_offsets
+from clock_fit import ClockMap
 from session_layout import manifest_path, raw_file, session_root, update_manifest
 from session_lock import locked_session
 
@@ -51,25 +51,24 @@ def _channel(stream, label, default):
         return default
 
 
-class PhoneClock:
+class PhoneClock(ClockMap):
     """Map phone Unix seconds to session LSL seconds: lsl = phone + offset(phone)."""
 
-    def __init__(self, phone_points, offsets, method, notes):
-        order = np.argsort(phone_points)
-        self.phone, self.offset = np.asarray(phone_points, float)[order], np.asarray(offsets, float)[order]
-        if len(self.phone) < 1 or np.any(np.diff(self.phone) <= 0):
-            raise ValueError("Unusable phone clock measurements")
-        self.method, self.notes = method, notes
+    def __init__(self, phone_points, offsets, method, notes, **kwargs):
+        try:
+            super().__init__(phone_points, offsets, method=method, notes=notes, **kwargs)
+        except ValueError as exc:
+            raise ValueError("Unusable phone clock measurements") from exc
 
-    def __call__(self, phone_seconds):
-        phone_seconds = np.asarray(phone_seconds, dtype=float)
-        return phone_seconds + np.interp(phone_seconds, self.phone, self.offset)
+    @property
+    def phone(self):
+        return self.source
 
     def report(self):
-        return {"method": self.method, "measurements": len(self.phone),
-                "drift_ppm": round(drift_ppm(self.phone, self.offset), 3),
-                "first_phone_unix": float(self.phone[0]), "last_phone_unix": float(self.phone[-1]),
-                "notes": self.notes, "points": [[float(p), float(o)] for p, o in zip(self.phone, self.offset)]}
+        data = super().report()
+        data["first_phone_unix"] = data.pop("first_source")
+        data["last_phone_unix"] = data.pop("last_source")
+        return data
 
 
 def phone_clock(streams):
@@ -80,12 +79,16 @@ def phone_clock(streams):
         lsl_minus_phone = values[:, _channel(checks, "lsl_minus_phone", 0)]
         trips = values[:, _channel(checks, "round_trip_min", 3)]
         measured_at = np.asarray(checks["time_stamps"], dtype=float)
-        smooth = smooth_offsets(measured_at, lsl_minus_phone)
-        phone = measured_at - smooth
-        spread = float(np.std(lsl_minus_phone - smooth)) * 1000
-        return PhoneClock(phone, smooth, "Neon time-echo offset checks (drift trend + running median of 5)",
-                          {"offset_check_spread_ms": round(spread, 3),
-                           "median_round_trip_ms": round(float(np.median(trips)) * 1000, 2)})
+        cmap = ClockMap.from_measurements(
+            measured_at, lsl_minus_phone, axis="target", round_trips=trips, window=5,
+            method="Neon time-echo offset checks (RTT-filtered, Theil-Sen drift + running median of 5)",
+        )
+        notes = {"offset_check_spread_ms": round(cmap.spread_ms, 3),
+                 "median_round_trip_ms": cmap.median_rtt_ms,
+                 "rtt_filtered": cmap.rtt_filtered}
+        return PhoneClock(cmap.source, cmap.offset, cmap.method, notes, slope=cmap.slope,
+                          spread_ms=cmap.spread_ms, rtt_filtered=cmap.rtt_filtered,
+                          median_rtt_ms=cmap.median_rtt_ms, raw_count=cmap.raw_count)
     gaze = next((s for s in streams if s["info"]["name"][0] == "Neon_Gaze"), None)
     if gaze is None or len(gaze["time_stamps"]) < 10:
         raise ValueError("Session has neither Neon_ClockOffset checks nor live Neon gaze to map the phone clock")
@@ -97,11 +100,17 @@ def phone_clock(streams):
     centers, floors = [], []
     for b in np.unique(bins):
         inside = bins == b
-        centers.append(float(np.median(phone[inside])))
-        floors.append(float(delay[inside].min()))
-    smooth = smooth_offsets(centers, floors)
-    return PhoneClock(np.asarray(centers), smooth, "Minimum delay of live gaze in 10 s windows (fallback)",
-                      {"bias": "includes the smallest Wi-Fi delivery delay, typically a few ms"})
+        idx = np.flatnonzero(inside)
+        min_pos = idx[int(np.argmin(delay[inside]))]
+        centers.append(float(phone[min_pos]))
+        floors.append(float(delay[min_pos]))
+    cmap = ClockMap.from_measurements(
+        centers, floors, axis="source", window=5,
+        method="Minimum delay of live gaze in 10 s windows (fallback)",
+    )
+    return PhoneClock(cmap.source, cmap.offset, cmap.method,
+                      {"bias": "includes the smallest Wi-Fi delivery delay, typically a few ms"},
+                      slope=cmap.slope, spread_ms=cmap.spread_ms, raw_count=cmap.raw_count)
 
 
 def cross_checks(clock, streams, events):
@@ -288,7 +297,7 @@ def sync_neon(folder, neon_folder, register_scene=False):
         if report["scene_videos"] or report["files"]:
             report["note"] = ("Phone times outside the offset checks "
                               f"({coverage['first_phone_unix']:.0f}-{coverage['last_phone_unix']:.0f} Unix s) "
-                              "use the nearest measured offset")
+                              "extrapolate along the fitted linear drift slope")
         if register_scene:
             for video, frames_csv, stamps, suffix in videos:
                 packets = count_packets(video)

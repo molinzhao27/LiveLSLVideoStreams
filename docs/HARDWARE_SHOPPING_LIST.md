@@ -16,6 +16,7 @@ rose during 2026. The four GoPro HERO13s are already owned.
 | Battery | **Anker Power Bank 25K 165 W, built-in cables (A1695)**: 90 Wh, 4 outputs, pass-through charging documented | Anker 737 24K ($88–95); UGREEN Nexode 25,000 mAh 200 W | ~$105–135 |
 | GoPro power | **Measure first** (power meter below): if the Pi's USB with `usb_max_current_enable=1` (1.6 A total) runs the GoPro for 5 hours, nothing extra is needed | **Waveshare USB3.2-Gen1-HUB-4U** (states up to 2 A per port; its wiki also says 1.2 A, so verify) plus a USB-C PD trigger cable to power it; official Raspberry Pi USB 3 hub ($12, per-port limit unpublished) | $0 / ~$30 |
 | Cables | Short USB-A to USB-C data cable (Pi to GoPro), short USB-C to USB-C power cable (bank to Pi) | Anker or Cable Matters short packs | ~$10–20 |
+| Sync LED | **3 mm visible red or green LED + 330 Ω resistor + 2-pin DuPont jumper** on Pi GPIO17 (Pin 11) / GND (Pin 9), plus **1 mm black-jacketed PMMA optical fiber** routed to the GoPro lens bezel corner | Direct hooded 3 mm LED on a short printed arm | ~$1–5 |
 | Mounting | Light stand + clamp; GoPro-to-1/4"-20 adapter; Velcro One-Wrap straps for Pi and bank | Neewer 7 ft stands (2-pack ~$41); Manfrotto 035 super clamp (~$47) | ~$35–70 |
 
 Estimated node draw: Pi 5 about 3–4 W plus GoPro about 3–5 W (calculated from

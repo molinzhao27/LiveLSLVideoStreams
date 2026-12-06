@@ -177,8 +177,15 @@ def combine_session(folder, fps=30, width=1920, height=1080, require_calibration
                         x, y = col*width//columns, row*height//rows
                         tile_w, tile_h = (col+1)*width//columns-x, (row+1)*height//rows-y
                         age = stamp-active.stamps[source_index] if source_index >= 0 else 0
-                        calibrated = active is not None and active.calibration["mode"] != "arrival_time_only"
-                        timing_label = " [flash-corrected]" if calibrated else " [arrival time]"
+                        mode = active.calibration["mode"] if active is not None else "arrival_time_only"
+                        if mode == "arrival_time_only":
+                            timing_label = " [arrival time]"
+                        elif mode == "clock_synced_only":
+                            timing_label = " [clock-synced]"
+                        elif active.calibration.get("flash_source") == "node_led":
+                            timing_label = " [LED-synced]"
+                        else:
+                            timing_label = " [flash-corrected]"
                         draw_tile(canvas, (x, y, tile_w, tile_h), label + timing_label, frame, age)
                         mapping.extend([active.path.name if source_index >= 0 else "", source_index,
                                         active.stamps[source_index] if source_index >= 0 else ""])

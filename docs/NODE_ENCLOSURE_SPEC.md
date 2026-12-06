@@ -68,6 +68,18 @@ the airflow it needs must come from the drawings too.
 - A tether hole for a safety cord to the stand. Printed parts must not be the only
   thing holding equipment above head height.
 
+**Sync LED / optical fiber (main optical sync mechanism)**
+- Internal 3 mm LED pocket inside the Pi case aligned with a **1 mm optical
+  fiber** (PMMA, black-jacketed) ferrule/clamp, plus a small clip on the GoPro
+  mount holding the fiber tip at the **top-left or top-right corner of the lens
+  bezel** (same vertical row on all 4 nodes to keep rolling-shutter scanout
+  consistent, zero stray light in the room).
+- Access to Pi header Pins 9 (GND) and 11 (GPIO17) inside the case (a 2-pin
+  DuPont header with inline 330 Ω resistor).
+- Alternative if not using optical fiber: a short hooded 3 mm LED arm clipped
+  to the GoPro mount aimed inward at a corner of the lens, shielded from the
+  patient's view.
+
 **Cables**
 - Short cable runs: Pi to GoPro about 15–30 cm, bank to Pi about 15–30 cm.
 - Clips or channels for both cables, with strain relief at the GoPro end.

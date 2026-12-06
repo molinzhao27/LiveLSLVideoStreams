@@ -17,6 +17,7 @@ from pathlib import Path
 
 from session_layout import calibration_path, manifest_path, raw_file, session_root
 from session_lock import locked_session
+from clock_fit import ClockMap
 
 import numpy as np
 
@@ -58,6 +59,62 @@ def anchor_clock_times(timestamps, anchors):
     return np.asarray(observed)
 
 
+def apply_calibration_model(clock, anchors, observed, references, model):
+    """Map clock timestamps using constant, piecewise, or burst-grouped piecewise offsets."""
+    offsets = references - observed
+    if model == "constant":
+        return clock + float(np.median(offsets))
+    if model == "piecewise":
+        return clock + np.interp(clock, observed, offsets)
+    if model == "piecewise_bursts":
+        # Group ON/OFF edges belonging to the same flash burst so each burst
+        # contributes one bias-canceled median offset at its mean time, then
+        # interpolate smoothly across bursts over multi-hour recordings.
+        burst_times, burst_offsets = [], []
+        order = []
+        grouped = {}
+        for idx, anchor in enumerate(anchors):
+            key = anchor.get("burst", f"_idx_{idx}")
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append(idx)
+        for key in order:
+            members = grouped[key]
+            burst_times.append(float(np.mean(observed[members])))
+            burst_offsets.append(float(np.median(offsets[members])))
+        bt = np.asarray(burst_times, dtype=float)
+        bo = np.asarray(burst_offsets, dtype=float)
+        if len(bt) == 1:
+            return clock + float(bo[0])
+        if np.any(np.diff(bt) <= 0):
+            raise ValueError("Calibration burst timestamps must be strictly increasing")
+        return clock + np.interp(clock, bt, bo)
+    raise ValueError(f"unknown calibration model {model}")
+
+
+def resolve_video_clock(folder, filename, original, entry):
+    """Return the monotonic observation clock array for a calibrated video entry."""
+    clock_name = entry.get("clock", "lsl_arrival")
+    if clock_name == "lsl_arrival":
+        return original, clock_name
+    if clock_name in ("source_unix_seconds", "neon_phone_clock"):
+        csv_path = raw_file(folder, filename).with_suffix(".frames.csv")
+        recorded, rows = read_frame_times(csv_path, len(original))
+        source = np.asarray([float(r.get("source_unix_seconds") or "nan") for r in rows])
+        if (len(source) != len(original) or not np.isfinite(source).all() or np.any(np.diff(source) <= 0)
+                or not np.allclose(recorded, original, rtol=0, atol=1e-8)):
+            raise ValueError(f"{filename}: missing or mismatched source-clock frame timestamps")
+        if clock_name == "neon_phone_clock":
+            clock_map = ClockMap.from_report(entry["phone_clock"])
+            clock = clock_map(source)
+            if not np.isfinite(clock).all() or np.any(np.diff(clock) <= 0):
+                raise ValueError(f"{filename}: drift-corrected phone clock is not strictly increasing")
+            return clock, clock_name
+        return (source - float(entry["source_origin"])) + float(entry["lsl_origin"]), clock_name
+    raise ValueError(f"{filename}: unknown calibration clock {clock_name}")
+
+
 def corrected_timestamps(folder, filename, timestamps):
     original = np.asarray(timestamps, dtype=float)
     if original.ndim != 1 or not len(original) or not np.isfinite(original).all() or np.any(np.diff(original) <= 0):
@@ -72,6 +129,20 @@ def corrected_timestamps(folder, filename, timestamps):
         entry = calibration.get("videos", {}).get("Neon_Scene.mp4")
     if entry is None:
         return original, report
+    model = entry.get("model", "piecewise")
+    clock, clock_name = resolve_video_clock(folder, filename, original, entry)
+    if model == "clock_only":
+        report.update({
+            "mode": "clock_synced_only",
+            "model": model,
+            "flash_source": entry.get("flash_source", "none"),
+            "clock": clock_name,
+            "min_offset_ms": float((clock - original).min() * 1000),
+            "max_offset_ms": float((clock - original).max() * 1000),
+            "validation": entry.get("validation", "Drift-tracked device clock without optical flash"),
+            "reference": "Time-echo device clock sync (no optical flash applied)",
+        })
+        return clock, report
     anchors = entry.get("anchors", [])
     if len(anchors) < 2:
         raise ValueError(f"{filename}: calibration needs at least two measured flash matches")
@@ -80,41 +151,29 @@ def corrected_timestamps(folder, filename, timestamps):
     references = np.asarray([a["reference_lsl"] for a in anchors], dtype=float)
     if any(type(i) is not int or i < 0 or i >= len(original) for i in indices):
         raise ValueError(f"{filename}: calibration frame index outside source video")
-    clock = original
-    clock_name = entry.get("clock", "lsl_arrival")
-    if clock_name == "source_unix_seconds":
-        csv_path = raw_file(folder, filename).with_suffix(".frames.csv")
-        recorded, rows = read_frame_times(csv_path, len(original))
-        source = np.asarray([float(r.get("source_unix_seconds") or "nan") for r in rows])
-        if (len(source) != len(original) or not np.isfinite(source).all() or np.any(np.diff(source) <= 0)
-                or not np.allclose(recorded, original, rtol=0, atol=1e-8)):
-            raise ValueError(f"{filename}: missing or mismatched source-clock frame timestamps")
-        clock = (source-float(entry["source_origin"]))+float(entry["lsl_origin"])
-    elif clock_name != "lsl_arrival":
-        raise ValueError(f"{filename}: unknown calibration clock {clock_name}")
     observed = anchor_clock_times(clock, anchors)
     if (not np.isfinite(clock).all() or not np.isfinite(observed).all()
             or not np.isfinite(references).all() or np.any(np.diff(observed) <= 0)
             or np.any(np.diff(references) <= 0)):
         raise ValueError(f"{filename}: flash matches must have increasing finite timestamps")
-    offsets = references-observed
     # Piecewise offset changes accommodate measured latency changes. Outside the
     # observed interval, use the nearest measured offset rather than invent drift.
-    model = entry.get("model", "piecewise")
-    if model == "constant":
-        corrected = clock + float(np.median(offsets))
-    elif model == "piecewise":
-        corrected = clock + np.interp(clock, observed, offsets)
-    else:
-        raise ValueError(f"{filename}: unknown calibration model {model}")
-    report.update({"mode": "measured_flash_correction", "anchors": len(anchors),
+    try:
+        corrected = apply_calibration_model(clock, anchors, observed, references, model)
+    except ValueError as exc:
+        raise ValueError(f"{filename}: {exc}") from exc
+    flash_source = entry.get("flash_source", "screen_flash")
+    reference_note = ("Raspberry Pi GPIO LED (microsecond hardware trigger; no display lag)"
+                      if flash_source == "node_led"
+                      else "Completed PC display draws, not measured photon emission or camera trigger")
+    report.update({"mode": "measured_flash_correction", "flash_source": flash_source, "anchors": len(anchors),
         "first_anchor_lsl": float(references[0]), "last_anchor_lsl": float(references[-1]),
         "min_offset_ms": float((corrected-original).min()*1000), "max_offset_ms": float((corrected-original).max()*1000),
         "max_anchor_gap_seconds": float(np.diff(references).max()),
         "frames_outside_anchor_span": int(np.sum((clock < observed[0]) | (clock > observed[-1]))),
         "clock": clock_name, "interpolated_crossings": any("fraction" in a for a in anchors),
         "accuracy": "Not established by these anchors; verify against independent visible events",
-        "reference": "Completed PC display draws, not measured photon emission or camera trigger"})
+        "reference": reference_note})
     report["model"] = model
     report["validation"] = entry.get("validation", "No independent validation matches supplied")
     return corrected, report

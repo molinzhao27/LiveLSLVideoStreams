@@ -45,11 +45,13 @@ Missing streams and stale/invalid samples are labeled; gaps are not connected.
 No waveform filtering, data resampling, or XDF modification is performed.
 
 EEG and accelerometer use recorded LSL clock corrections without an additional
-device-delay adjustment. This recorder saves offset collection times on the PC
-clock; the panel converts those to sender time before interpolating offsets.
-Small overlapping chunk timestamps are drawn in timestamp order, preserving the
-original sample index in the export CSV. For local Neon gaze with source-phone
-timestamps, the display maps the phone clock through the calibrated scene's flash
+device-delay adjustment. New sessions store XDF clock-offset collection times on
+the sender's clock (matching LabRecorder, `pyxdf`, MNE, and EEGLAB); the panel
+and node ingest also auto-detect legacy sessions whose collection times were
+stored on the PC clock. Small overlapping chunk timestamps are drawn in
+timestamp order, preserving the original sample index in the export CSV. For
+local Neon gaze with source-phone timestamps, the display maps the phone clock
+through `Neon_ClockOffset` (when recorded) and the calibrated scene's flash
 anchors. Otherwise it prefers native LSL gaze and its recorded clock corrections.
 These are display mappings; the original and synchronized XDFs remain unchanged.
 
@@ -191,14 +193,19 @@ one-frame test, including the cross-camera spread on the third flash. At 30 fps,
 one frame is approximately 33.3 ms. The annotated Neon copy uses the raw Neon
 calibration because their frame indices/timestamps correspond. Ambiguous patterns,
 poor contrast, missing flashes, or excessive measured disagreement fail explicitly.
-New calibrations interpolate each brightness-threshold crossing between adjacent
-frames, storing its fractional position instead of rounding every transition to
-a frame boundary. These are timing estimates, not additional captured frames.
-For Neon, valid source-phone timestamps form the video clock, avoiding variations
-in PC delivery time. GoPro uses its saved PC arrival clock because no sensor clock
-was recorded. Both corrected XDF frame streams and video exports use this same
-mapping; Neon gaze charts use the matching fractional source-clock anchors.
-Existing whole-frame calibrations remain readable without modification.
+New calibrations interpolate both rising (ON) and falling (OFF) brightness-threshold
+crossings between adjacent frames (canceling symmetric threshold/gamma bias),
+storing their fractional positions instead of rounding to frame boundaries. On
+Windows, **SYNC FLASH** flushes against DWM VSync (`DwmFlush`) before stamping
+and uses non-periodic pulse widths to prevent alias matches. For Neon, valid
+source-phone timestamps are drift-corrected with `Neon_ClockOffset` (when
+recorded) before flash anchoring, so multi-hour sessions follow phone crystal
+drift. GoPro uses its saved camera-PTS/node clock (in node mode) or PC arrival
+clock (in direct USB mode). When multiple complete flash bursts occur in a
+recording, automatic calibration calibrates every detected burst
+(`piecewise_bursts`), validates cross-camera spread on each burst, and reports
+any measured latency shift across the session. Existing whole-frame and
+single-burst calibrations remain readable without modification.
 `--max-delay` on `calibrate_sync.py` changes the search range (default 10 seconds).
 The detector checks measured ON/OFF pulse durations to distinguish the flashes
 from the bright preview returning afterward. Only candidates within the one-frame
@@ -426,10 +433,13 @@ The separate gaze preview shows the last two seconds in scene pixel coordinates.
 
 These arrival clocks provide approximate cross-device alignment and include
 network/decode latency; they are not a claim of exposure-level synchronization.
-BrainFlow PC timestamps map to LSL using the session-start PC clock offset.
-External LSL timestamps stay unchanged, with measured LSL clock offsets stored
-separately. A display-only adjustment handles external streams using a foreign
-epoch; it does not repair such timestamps in the saved XDF.
+BrainFlow PC timestamps map to LSL using a periodically refreshed wall-to-LSL
+clock offset (every 10 s) so Windows wall-clock slewing does not drift EEG
+timestamps; on Windows, setting the OpenBCI FTDI USB-serial driver Latency Timer
+from its 16 ms default down to 1 ms reduces serial batching jitter. External LSL
+timestamps stay unchanged, with measured LSL clock offsets stored separately in
+standard XDF sender-clock format. A display-only adjustment handles external
+streams using a foreign epoch; it does not repair such timestamps in the saved XDF.
 
 An unavailable/stalled device is reported while the other devices continue.
 Check console messages, preview frame ages and `raw/session.json` for missing data.

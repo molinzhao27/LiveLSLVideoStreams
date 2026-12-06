@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import importlib
 import json
 import math
 import queue
 import re
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -127,9 +129,10 @@ class Session:
             "gopro_recordings": self.gopro_clips, "aligned_videos": [], "sync_flashes": [],
             "timing": {
                 "GoPro": "PC frame arrival on LSL clock, not sensor exposure time",
-                "Neon": "PC receipt on LSL clock; original phone Unix seconds also retained",
-                "Cyton_direct": "BrainFlow PC Unix timestamps mapped to LSL at session start",
-                "external_LSL": "original timestamps plus periodic LSL clock offsets",
+                "Neon": "PC receipt on LSL clock; original phone Unix seconds and periodic time-echo offsets retained",
+                "Cyton_direct": "BrainFlow PC Unix timestamps mapped to LSL with periodic wall-to-LSL offset tracking",
+                "external_LSL": "original timestamps plus periodic LSL clock offsets (XDF sender-clock collection times)",
+                "xdf_clock_offset_domain": "sender",
                 "video": "constant-rate MP4; use frame CSV or XDF for actual timing",
             },
         }
@@ -259,15 +262,48 @@ class Session:
         with self.preview_lock:
             self.frames[name] = (stamp, small, source_unix, (w, h))
 
-    def sync_flash_marker(self, burst, phase):
+    def sync_flash_marker(self, burst, phase, extra=None):
         stamp = local_clock()
         with self.lock:
             clip = self.gopro_clips[-1] if self.gopro_clips else None
             title = clip["title"] if clip and clip["stop_lsl"] is None else "preview"
-            self.manifest["sync_flashes"].append({"burst": burst, "phase": phase,
-                                                  "lsl_timestamp": stamp, "recording_title": title})
+            entry = {"burst": burst, "phase": phase, "lsl_timestamp": stamp, "recording_title": title}
+            if extra:
+                entry.update(extra)
+            self.manifest["sync_flashes"].append(entry)
             self.marker(f"SYNC_FLASH {burst} {phase} {title}", stamp)
         self.save_manifest()
+
+    def blink_nodes(self, reason="manual"):
+        """Trigger an immediate GPIO LED sync burst on all active Raspberry Pi nodes."""
+        with self.lock:
+            nodes = [dict(n) for n in self.manifest.get("gopro_nodes", []) if n.get("recording_id")]
+        if not nodes:
+            self.set_status("LED sync", "No active camera nodes to blink")
+            return
+        self.marker(f"LED_SYNC_TRIGGER {reason}")
+        self.set_status("LED sync", f"Triggering LED burst on {len(nodes)} node(s)...")
+
+        def run():
+            from concurrent.futures import ThreadPoolExecutor
+
+            def one(entry):
+                client = NodeClient(entry["address"], entry["port"], timeout=8.0)
+                return entry["node"], client.blink(reason=reason)
+
+            ok = 0
+            with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+                for fut in [pool.submit(one, n) for n in nodes]:
+                    try:
+                        node_name, info = fut.result()
+                        ok += 1
+                        if info:
+                            self.set_status(f"LED {node_name}", f"Burst {info.get('burst', 'ok')}")
+                    except Exception as exc:
+                        self.set_status("LED sync", f"Node blink failed: {exc}")
+            self.set_status("LED sync", f"Completed LED burst on {ok}/{len(nodes)} node(s)")
+
+        threading.Thread(target=run, name="BlinkNodes", daemon=True).start()
 
     def preview_data(self, name, samples, stamps, label=None):
         records = [(float(t), list(v)) for t, v in zip(stamps, samples)]
@@ -666,6 +702,10 @@ def gopro_node_worker(session, node, index):
     client = NodeClient(node["address"], node["port"])
     entry = {"slot": name, "node": node["name"], "address": node["address"], "port": node["port"],
              "preview_port": preview_port}
+    if node.get("led_roi") is not None:
+        entry["led_roi"] = list(node["led_roi"])
+    if node.get("neon_reference"):
+        entry["neon_reference"] = True
     with session.lock:
         session.manifest["gopro_nodes"].append(entry)
     clock = session.outlet(name + "_NodeClock", "ClockOffset",
@@ -694,8 +734,10 @@ def gopro_node_worker(session, node, index):
             except Exception as exc:
                 session.set_status(name + " node", f"Unreachable ({exc.__class__.__name__}); node keeps recording")
                 continue
+            led_bursts = state.get("led_bursts", 0)
+            led_note = f", {led_bursts} LED burst(s)" if led_bursts else ""
             session.set_status(name + " node", f"{state.get('fps', 0):.0f} fps saved on node, "
-                               f"{state.get('bytes', 0)/1e9:.2f} GB, last data {state.get('last_data_age_s', '?')} s ago")
+                               f"{state.get('bytes', 0)/1e9:.2f} GB{led_note}, last data {state.get('last_data_age_s', '?')} s ago")
 
     try:
         session.set_status(name, f"Starting node {node['name']} ({node['address']})")
@@ -706,7 +748,12 @@ def gopro_node_worker(session, node, index):
             except NodeConflict as exc:
                 # An earlier session's Stop never reached this node. That session is
                 # over, so finish its recording (kept on the node) and start this one.
-                previous = client.stop()
+                try:
+                    previous = client.stop()
+                except Exception as stop_exc:
+                    session.set_status(name, f"Node busy ({exc}); stop retry failed ({stop_exc.__class__.__name__})")
+                    session.stop.wait(3)
+                    continue
                 with session.lock:
                     entry["stopped_previous_recording"] = previous
                 session.set_status(name, f"Stopped a recording left from an earlier session ({exc})")
@@ -719,7 +766,10 @@ def gopro_node_worker(session, node, index):
         recording = reply.get("recording", {})
         with session.lock:
             entry.update({"recording_id": recording.get("recording_id"), "camera": reply.get("camera"),
-                          "lsl_stream": f"GoProNode_{node['name']}_Frames", "node_lsl": reply.get("lsl")})
+                          "lsl_stream": f"GoProNode_{node['name']}_Frames", "node_lsl": reply.get("lsl"),
+                          "led": reply.get("led")})
+            if "led_roi" not in entry and reply.get("led_roi") is not None:
+                entry["led_roi"] = reply["led_roi"]
         session.save_manifest()
         session.spawn(name + " clock", ping_loop)
         session.spawn(name + " node status", status_loop)
@@ -792,21 +842,32 @@ def neon_worker(session):
             session.set_status("Neon gaze", "Recording")
 
     def offset_loop():
-        # Phone-to-PC clock checks let neon_sync.py place the Companion's own
-        # recording on this session's LSL clock after the session.
-        while not (session.stop.is_set() or local_stop.is_set()):
+        # Phone-to-PC clock checks let calibrate_sync.py and neon_sync.py track
+        # phone clock drift across multi-hour recordings.
+        final = False
+        while not local_stop.is_set():
             try:
                 estimate = device.estimate_time_offset(number_of_measurements=40)
             except Exception as exc:
                 session.set_status("Neon clock", f"Offset check failed: {exc}")
             else:
                 if estimate is None:
-                    session.set_status("Neon clock", "Companion app does not support offset checks")
-                    return
-                values = neon_offset_sample(estimate, time.time() - local_clock())
-                session.push(offset_stream, [values], [local_clock()])
-                session.set_status("Neon clock", f"Offset checked (round trip {values[3]*1000:.0f} ms)")
-            session.stop.wait(args.neon_offset_interval)
+                    if getattr(device, "time_echo_port", True) is None:
+                        session.set_status("Neon clock", "Companion app does not support offset checks")
+                        return
+                    session.set_status("Neon clock", "Offset check unavailable; will retry")
+                else:
+                    try:
+                        values = neon_offset_sample(estimate, time.time() - local_clock())
+                    except Exception as exc:
+                        session.set_status("Neon clock", f"Offset parse failed: {exc}")
+                    else:
+                        session.push(offset_stream, [values], [local_clock()])
+                        session.set_status("Neon clock", f"Offset checked (round trip {values[3]*1000:.0f} ms)")
+            if final or local_stop.is_set():
+                return
+            # After Stop, take one last measurement to bracket the end of the recording.
+            final = session.stop.wait(args.neon_offset_interval)
 
     def event_loop():
         while not (session.stop.is_set() or local_stop.is_set()) or not session.neon_events.empty():
@@ -889,10 +950,24 @@ def cyton_worker(session):
     with session.lock:
         session.manifest["brainflow_board_description"] = description
 
+    def measure_unix_to_lsl():
+        samples = [local_clock() - time.time() for _ in range(5)]
+        return float(np.median(samples))
+
+    unix_to_lsl = session.unix_to_lsl
+    next_clock_refresh = time.monotonic() + 10.0
+    clock_history = [{"lsl": local_clock(), "lsl_minus_unix": unix_to_lsl}]
+
     def drain():
+        nonlocal unix_to_lsl, next_clock_refresh
+        now_mono = time.monotonic()
+        if now_mono >= next_clock_refresh:
+            unix_to_lsl = measure_unix_to_lsl()
+            clock_history.append({"lsl": local_clock(), "lsl_minus_unix": unix_to_lsl})
+            next_clock_refresh = now_mono + 10.0
         data = board.get_board_data()
         if data.shape[1]:
-            stamps = data[timestamp] + session.unix_to_lsl
+            stamps = data[timestamp] + unix_to_lsl
             session.push(raw, data.T.tolist(), stamps)
             session.preview_data("Cyton_Raw", data.T.tolist(), stamps)
             for name, indices, stream in groups:
@@ -915,6 +990,13 @@ def cyton_worker(session):
                 board.stop_stream()
                 drain()
         finally:
+            if len(clock_history) > 1:
+                offsets = [c["lsl_minus_unix"] for c in clock_history]
+                with session.lock:
+                    session.manifest["cyton_clock_checks"] = {
+                        "count": len(clock_history),
+                        "max_wall_clock_shift_ms": round((max(offsets) - min(offsets)) * 1000, 3),
+                    }
             if prepared:
                 board.release_session()
 
@@ -930,25 +1012,37 @@ def external_lsl_worker(session):
             inlet.open_stream(timeout=5)
             sid = session.register(full)
             due = 0
+            got_offset = False
             correction = 0
             last = time.monotonic()
             pending = None
             while True:
                 if session.stop.is_set() and pending is None:
-                    # Drain the backlog present at shutdown. A still-running
-                    # sender must not keep this recorder alive indefinitely.
+                    # Take one last offset measurement to bracket shutdown, then
+                    # drain the backlog present at shutdown without chasing a live sender.
+                    try:
+                        correction = inlet.time_correction(timeout=.1)
+                    except LslTimeoutError:
+                        pass
+                    else:
+                        now = local_clock()
+                        with session.lock:
+                            session.writer.write_clock_offset(sid, now - correction, correction)
                     pending = inlet.samples_available()
                 if pending is not None and pending <= 0:
                     break
                 if pending is None and local_clock() >= due:
                     try:
-                        correction = inlet.time_correction(timeout=.05)
+                        correction = inlet.time_correction(timeout=.25 if not got_offset else .05)
                     except LslTimeoutError:
                         due = local_clock() + 1
                     else:
+                        got_offset = True
+                        now = local_clock()
+                        # Standard XDF / LabRecorder convention: collection_time on sender clock.
                         with session.lock:
-                            session.writer.write_clock_offset(sid, local_clock(), correction)
-                        due = local_clock() + 5
+                            session.writer.write_clock_offset(sid, now - correction, correction)
+                        due = now + 5
                 samples, stamps = inlet.pull_chunk(timeout=.05 if pending is None else 0,
                     max_samples=4096 if pending is None else min(4096, pending))
                 if samples:
@@ -1049,8 +1143,21 @@ def simulation_worker(session):
             overlay_sink.close()
 
 
+def _flush_vsync() -> bool:
+    """Wait for the Windows DWM compositor VSync after a draw, if available."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return ctypes.windll.dwmapi.DwmFlush() == 0
+    except Exception:
+        return False
+
+
 class SyncFlash:
-    """Nonblocking visible reference; timestamps describe completed draw calls."""
+    """Nonblocking visible reference with non-periodic pulse widths and optional VSync flush."""
+
+    # Distinct ON/OFF durations prevent periodic alias matches in auto-detection.
+    DURATIONS = (0.18, 0.24, 0.30, 0.18, 0.24, 0.30)
 
     def __init__(self, session, pyplot=None):
         import matplotlib.pyplot as plt
@@ -1092,9 +1199,12 @@ class SyncFlash:
         figure.canvas.flush_events()
         if not self._still_open(figure):
             return
-        self.session.sync_flash_marker(self.burst, f"{'ON' if white else 'OFF'}_{self.phase//2+1}")
+        draw_lsl = local_clock()
+        flushed = _flush_vsync()
+        extra = {"vsync_flushed": flushed, "draw_lsl": draw_lsl} if flushed else {"vsync_flushed": False}
+        self.session.sync_flash_marker(self.burst, f"{'ON' if white else 'OFF'}_{self.phase//2+1}", extra=extra)
+        self.due = time.monotonic() + self.DURATIONS[self.phase]
         self.phase += 1
-        self.due = time.monotonic() + (.2 if white else .3)
 
     def _still_open(self, figure):
         if self.session.stop.is_set():

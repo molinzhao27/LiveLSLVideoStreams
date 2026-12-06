@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 
+from clock_fit import ClockMap, resolve_clock_times
 from session_layout import calibration_path, raw_file, session_root
-from video_sync import anchor_clock_times, read_frame_times
+from video_sync import anchor_clock_times, apply_calibration_model, read_frame_times
 
 import cv2
 import numpy as np
@@ -34,14 +35,15 @@ def pc_timestamps(stream):
         return stamps.copy(), "No clock offsets recorded; original timestamps"
     if len(collected) != len(offsets) or not np.isfinite(collected).all() or not np.isfinite(offsets).all():
         raise ValueError("Invalid recorded LSL clock offsets")
-    remote = collected-offsets
+    remote = resolve_clock_times(collected, offsets, stamps)
     if np.any(np.diff(remote) <= 0):
         raise ValueError("Clock reset or unordered clock measurements; automatic display mapping unavailable")
-    return stamps + np.interp(stamps, remote, offsets), "Recorded LSL clock offsets; no additional device-delay adjustment"
+    clock_map = ClockMap(remote, offsets)
+    return clock_map(stamps), "Recorded LSL clock offsets; no additional device-delay adjustment"
 
 
 def neon_gaze_times(root, manifest, stream):
-    """Map gaze's phone clock using scene flash anchors, not gaze arrival delay."""
+    """Map gaze's phone clock using scene flash anchors (and Neon_ClockOffset drift if calibrated)."""
     metadata = channel_metadata(stream["info"])
     labels = [first(c, "label") for c in metadata]
     if "source_unix_seconds" not in labels or not (calibration_path(root)).exists():
@@ -53,6 +55,13 @@ def neon_gaze_times(root, manifest, stream):
     entry = calibration.get("videos", {}).get(scene["file"])
     if entry is None:
         return None
+    model = entry.get("model", "piecewise")
+    source = np.asarray(stream["time_series"], dtype=float)[:, labels.index("source_unix_seconds")]
+    if not np.isfinite(source).all() or np.any(np.diff(source) < 0):
+        raise ValueError("Invalid Neon gaze source timestamps")
+    if model == "clock_only" and entry.get("clock") == "neon_phone_clock":
+        clock_map = ClockMap.from_report(entry["phone_clock"])
+        return clock_map(source)
     _, rows = read_frame_times(raw_file(root, scene["frame_times"]), scene.get("frames"))
     anchors = sorted(entry.get("anchors", []), key=lambda a: a["frame_index"])
     if len(anchors) < 2:
@@ -60,24 +69,23 @@ def neon_gaze_times(root, manifest, stream):
     phone_frames = np.array([float(row.get("source_unix_seconds") or "nan") for row in rows])
     if not np.isfinite(phone_frames).all() or np.any(np.diff(phone_frames) <= 0):
         raise ValueError("Invalid Neon scene source timestamps")
-    phone = anchor_clock_times(phone_frames-phone_frames[0], anchors)
     references = np.array([a["reference_lsl"] for a in anchors], dtype=float)
+    if entry.get("clock") == "neon_phone_clock":
+        clock_map = ClockMap.from_report(entry["phone_clock"])
+        frame_clock = clock_map(phone_frames)
+        observed = anchor_clock_times(frame_clock, anchors)
+        if (not np.isfinite(observed).all() or not np.isfinite(references).all()
+                or np.any(np.diff(observed) <= 0) or np.any(np.diff(references) <= 0)):
+            raise ValueError("Invalid Neon source-clock calibration anchors")
+        gaze_clock = clock_map(source)
+        return apply_calibration_model(gaze_clock, anchors, observed, references, model)
+    phone = anchor_clock_times(phone_frames - phone_frames[0], anchors)
     if (not np.isfinite(phone).all() or not np.isfinite(references).all()
             or np.any(np.diff(phone) <= 0) or np.any(np.diff(references) <= 0)):
         raise ValueError("Invalid Neon source-clock calibration anchors")
-    source = np.asarray(stream["time_series"], dtype=float)[:, labels.index("source_unix_seconds")]
-    if not np.isfinite(source).all() or np.any(np.diff(source) < 0):
-        raise ValueError("Invalid Neon gaze source timestamps")
-    model = entry.get("model", "piecewise")
-    relative_phone = phone-phone[0]
-    relative_source = (source-phone_frames[0])-phone[0]
-    if model == "constant":
-        result = relative_source + float(np.median(references-relative_phone))
-    elif model == "piecewise":
-        result = relative_source + np.interp(relative_source, relative_phone, references-relative_phone)
-    else:
-        raise ValueError("Unknown Neon calibration model")
-    return result
+    relative_phone = phone - phone[0]
+    relative_source = (source - phone_frames[0]) - phone[0]
+    return apply_calibration_model(relative_source, anchors, relative_phone, references, model)
 
 
 class Signal:

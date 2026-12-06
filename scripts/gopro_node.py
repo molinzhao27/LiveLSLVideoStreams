@@ -15,6 +15,7 @@ HTTP API (isolated recording network only; there is no authentication):
     GET  /status                 node, camera and recording health
     GET  /clock                  this node's clock, for laptop offset pings
     POST /start?session=S&slot=GoPro_1&preview_port=P[&preview_host=IP]
+    POST /blink[?reason=manual]  emit one coded 3-pulse GPIO LED sync burst
     POST /stop
     GET  /recordings             finished and active recordings with file sizes
     GET  /recordings/ID/FILE     download (supports "Range: bytes=N-")
@@ -30,6 +31,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -48,10 +50,190 @@ except Exception as exc:  # liblsl missing: still record; the laptop's HTTP ping
     local_clock = time.monotonic  # liblsl's local_clock is CLOCK_MONOTONIC on Linux too
     LSL_ERROR = str(exc)
 
-VERSION = 1
+VERSION = 2
 NAME_RE = re.compile(r"^[\w.-]{1,160}$")
 FRAME_COLUMNS = ["frame_index", "pts_ticks", "arrival_node_clock", "byte_offset", "segment", "keyframe"]
 CLOCK_NOTE = "pylsl.local_clock() of this node (CLOCK_MONOTONIC seconds on Linux)"
+# Distinct ON/OFF pulse durations (seconds) prevent periodic alias matches in calibration.
+LED_DURATIONS = (0.18, 0.24, 0.30, 0.18, 0.24, 0.30)
+DEFAULT_LED_GPIO = 17  # BCM GPIO17 (physical Pin 11, directly beside GND Pin 9)
+
+
+def parse_roi(text):
+    if text is None:
+        return None
+    parts = [int(p.strip()) for p in str(text).split(",")]
+    if len(parts) != 4 or parts[0] < 0 or parts[1] < 0 or parts[2] < 4 or parts[3] < 4:
+        raise ValueError("ROI must be x,y,w,h with x,y >= 0 and w,h >= 4")
+    return parts
+
+
+class SimulatedLed:
+    """In-memory LED driver for --simulate and unit tests (records exact state history)."""
+
+    def __init__(self, pin, active_low=False):
+        self.pin = pin
+        self.active_low = active_low
+        self.state = False
+        self.transitions = []
+
+    def set(self, on: bool):
+        self.state = bool(on)
+        self.transitions.append((local_clock(), self.state))
+
+    def close(self):
+        self.state = False
+
+    def describe(self):
+        return {"enabled": True, "gpio": self.pin, "backend": "simulated", "active_low": self.active_low}
+
+
+class GpioLed:
+    """Raspberry Pi GPIO LED driver supporting Pi 5 (RP1), Pi 3 A+, and Pi Zero 2 W."""
+
+    def __init__(self, pin, active_low=False):
+        self.pin = int(pin)
+        self.active_low = bool(active_low)
+        self.backend = None
+        self._handle = None
+        self._chip = None
+        self._line = None
+        self._device = None
+        self._open()
+        self.set(False)
+
+    def _open(self):
+        errors = []
+        # 1. lgpio: native on Raspberry Pi OS Bookworm / Pi 5 (RP1) and older Pis.
+        try:
+            import lgpio
+            for chip in (4, 0):
+                try:
+                    handle = lgpio.gpiochip_open(chip)
+                except Exception as exc:
+                    errors.append(f"lgpio chip {chip}: {exc}")
+                    continue
+                try:
+                    lgpio.gpio_claim_output(handle, self.pin, int(self.active_low))
+                except Exception as exc:
+                    lgpio.gpiochip_close(handle)
+                    errors.append(f"lgpio claim {chip}/{self.pin}: {exc}")
+                    continue
+                self.backend = f"lgpio (gpiochip{chip})"
+                self._handle = (lgpio, handle)
+                return
+        except ImportError as exc:
+            errors.append(f"lgpio: {exc}")
+
+        # 2. gpiod (libgpiod v2 or v1).
+        try:
+            import gpiod
+            for dev in ("/dev/gpiochip4", "/dev/gpiochip0"):
+                if not Path(dev).exists():
+                    continue
+                try:
+                    if hasattr(gpiod, "request_lines"):
+                        val = gpiod.line.Value.ACTIVE if self.active_low else gpiod.line.Value.INACTIVE
+                        req = gpiod.request_lines(
+                            dev, consumer="gopro-node-led",
+                            config={self.pin: gpiod.LineSettings(direction=gpiod.line.Direction.OUTPUT, output_value=val)},
+                        )
+                        self.backend = f"gpiod-v2 ({dev})"
+                        self._line = (gpiod, req, "v2")
+                        return
+                    chip = gpiod.Chip(dev)
+                    line = chip.get_line(self.pin)
+                    line.request(consumer="gopro-node-led", type=gpiod.LINE_REQ_DIR_OUT,
+                                 default_vals=[int(self.active_low)])
+                    self.backend = f"gpiod-v1 ({dev})"
+                    self._chip = chip
+                    self._line = (gpiod, line, "v1")
+                    return
+                except Exception as exc:
+                    errors.append(f"gpiod {dev}: {exc}")
+        except ImportError as exc:
+            errors.append(f"gpiod: {exc}")
+
+        # 3. gpiozero fallback.
+        try:
+            from gpiozero import DigitalOutputDevice
+            self._device = DigitalOutputDevice(self.pin, active_high=not self.active_low, initial_value=False)
+            self.backend = "gpiozero"
+            return
+        except Exception as exc:
+            errors.append(f"gpiozero: {exc}")
+
+        raise RuntimeError("No usable Raspberry Pi GPIO backend (" + "; ".join(errors) + ")")
+
+    def set(self, on: bool):
+        level = int(not on) if self.active_low else int(bool(on))
+        if self._handle is not None:
+            lgpio, handle = self._handle
+            lgpio.gpio_write(handle, self.pin, level)
+        elif self._line is not None:
+            gpiod, obj, ver = self._line
+            if ver == "v2":
+                obj.set_value(self.pin, gpiod.line.Value.ACTIVE if level else gpiod.line.Value.INACTIVE)
+            else:
+                obj.set_value(level)
+        elif self._device is not None:
+            if on:
+                self._device.on()
+            else:
+                self._device.off()
+
+    def close(self):
+        try:
+            self.set(False)
+        except Exception:
+            pass
+        if self._handle is not None:
+            lgpio, handle = self._handle
+            self._handle = None
+            try:
+                lgpio.gpio_free(handle, self.pin)
+            except Exception:
+                pass
+            try:
+                lgpio.gpiochip_close(handle)
+            except Exception:
+                pass
+        if self._line is not None:
+            _, obj, _ = self._line
+            self._line = None
+            try:
+                obj.release()
+            except Exception:
+                pass
+        if self._chip is not None:
+            try:
+                self._chip.close()
+            except Exception:
+                pass
+            self._chip = None
+        if self._device is not None:
+            try:
+                self._device.close()
+            except Exception:
+                pass
+            self._device = None
+
+    def describe(self):
+        return {"enabled": True, "gpio": self.pin, "backend": self.backend, "active_low": self.active_low}
+
+
+def open_led(pin, active_low=False, simulate=False):
+    """Open a Pi GPIO LED driver; gracefully degrades if GPIO is unavailable."""
+    if pin is None:
+        return None, {"enabled": False, "reason": "disabled"}
+    if simulate:
+        led = SimulatedLed(pin, active_low=active_low)
+        return led, led.describe()
+    try:
+        led = GpioLed(pin, active_low=active_low)
+        return led, led.describe()
+    except Exception as exc:
+        return None, {"enabled": False, "gpio": pin, "reason": str(exc)}
 
 
 def safe_name(value):
@@ -174,7 +356,7 @@ class SimulatedSource:
 class Recording:
     """Byte-exact stream segments plus one frames.csv row per started frame."""
 
-    def __init__(self, root, node, session, slot, camera, segment_seconds):
+    def __init__(self, root, node, session, slot, camera, segment_seconds, led_info=None, led_roi=None):
         base = safe_name(f"{session}_{node}")
         path, suffix = root / base, 1
         while path.exists():
@@ -200,9 +382,20 @@ class Recording:
             "stopped_clock": None, "complete": False, "segments": [], "frames": 0, "bytes": 0,
             "frames_csv": "frames.csv", "frame_columns": FRAME_COLUMNS, "pts_hz": PTS_HZ,
             "stream": "MPEG-TS bytes exactly as received; concatenate segments in order",
+            "led": led_info or {"enabled": False},
+            "led_roi": list(led_roi) if led_roi is not None else None,
+            "led_flashes": [],
             "events": [],
         }
         self.save()
+
+    def led_flash(self, burst, phase, node_clock, trigger="auto", gpio=None, uncertainty_s=0.0):
+        with self.lock:
+            self.meta["led_flashes"].append({
+                "burst": burst, "phase": phase, "node_clock": float(node_clock),
+                "trigger": str(trigger), "gpio": gpio, "uncertainty_s": round(float(uncertainty_s), 9),
+                "unix": time.time(),
+            })
 
     def save(self):
         with self.lock:
@@ -283,23 +476,47 @@ class Run:
         self.indexer = TsIndexer()
         self.recent = deque(maxlen=300)
         self.last_data = local_clock()
+        self.first_frame_at = None
         self.preview_errors = 0
         self.restarts = 0
+        self.blink_lock = threading.Lock()
+        self.led_bursts = 0
+        self.last_blink_at = None
+        self.last_blink_restarts = 0
         self.threads = []
         self.started = local_clock()
 
 
 class Node:
     def __init__(self, name, data_dir, source, port, segment_minutes=30, stall_timeout=10,
-                 max_hours=8, min_free_gb=2):
+                 max_hours=8, min_free_gb=2, led=None, led_info=None, led_interval=900.,
+                 led_start_delay=3., led_roi=None, led_durations=LED_DURATIONS):
         self.name, self.data_dir, self.source, self.port = name, Path(data_dir), source, port
         self.segment_seconds = segment_minutes * 60
         self.stall_timeout, self.max_seconds, self.min_free = stall_timeout, max_hours * 3600, min_free_gb * 1e9
+        self.led = led
+        self.led_info = led_info or (led.describe() if led is not None else {"enabled": False})
+        self.led_interval = float(led_interval)
+        self.led_start_delay = float(led_start_delay)
+        self.led_roi = list(led_roi) if led_roi is not None else None
+        self.led_durations = tuple(float(d) for d in led_durations)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.run = None
         self.last_summary = None
         self.sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Non-blocking preview forwarding ensures Wi-Fi TX congestion can never
+        # stall _receive and add arrival jitter to recorded camera frames.
+        self.sender.setblocking(False)
+
+    def close(self):
+        self.stop("node shutdown")
+        if self.led is not None:
+            self.led.close()
+        try:
+            self.sender.close()
+        except OSError:
+            pass
 
     def disk_free(self):
         return shutil.disk_usage(self.data_dir).free
@@ -325,7 +542,7 @@ class Node:
                 sock.bind((self.source.bind_ip, self.port))
                 sock.settimeout(.5)
                 recording = Recording(self.data_dir, self.name, session, slot, self.source.describe(),
-                                      self.segment_seconds)
+                                      self.segment_seconds, led_info=self.led_info, led_roi=self.led_roi)
             except BaseException:
                 sock.close()
                 raise
@@ -385,13 +602,73 @@ class Node:
             if thread is not current and thread.name == "Write":
                 thread.join()
         run.sock.close()
-        stats = run.indexer.stats() | {"preview_errors": run.preview_errors, "camera_restarts": run.restarts}
+        if self.led is not None:
+            try:
+                self.led.set(False)
+            except Exception:
+                pass
+        stats = run.indexer.stats() | {"preview_errors": run.preview_errors, "camera_restarts": run.restarts,
+                                       "led_bursts": run.led_bursts}
         summary = run.recording.close(stats, reason)
         run.outlet = None
         self.last_summary = summary
         print(f"[{summary['recording_id']}] stopped ({reason}): {summary['frames']} frames, "
               f"{summary['bytes']/1e9:.2f} GB", flush=True)
         return summary
+
+    def blink(self, trigger="manual"):
+        """Emit one coded 3-pulse GPIO LED burst stamped directly on this node's clock."""
+        if self.led is None:
+            raise RuntimeError(f"LED sync is not enabled on node {self.name}: {self.led_info.get('reason', 'disabled')}")
+        with self.lock:
+            run = self.run
+        if run is None:
+            raise Conflict("Node is not currently recording")
+        return self._run_blink(run, trigger)
+
+    def _run_blink(self, run, trigger):
+        if self.led is None or run.halt.is_set():
+            return None
+        with run.blink_lock:
+            if run.halt.is_set():
+                return None
+            burst = f"{self.name}_{run.led_bursts + 1}_{int(time.time() * 1000)}"
+            gpio = self.led_info.get("gpio")
+            try:
+                # Ensure dark baseline before ON_1.
+                self.led.set(False)
+                run.recording.led_flash(burst, "BEGIN", local_clock(), trigger=trigger, gpio=gpio)
+                if run.halt.wait(0.25):
+                    run.recording.led_flash(burst, "CANCELLED", local_clock(), trigger=trigger, gpio=gpio)
+                    return None
+                for step, duration in enumerate(self.led_durations):
+                    white = step % 2 == 0
+                    phase = f"{'ON' if white else 'OFF'}_{step // 2 + 1}"
+                    before = local_clock()
+                    self.led.set(white)
+                    after = local_clock()
+                    run.recording.led_flash(
+                        burst, phase, 0.5 * (before + after),
+                        trigger=trigger, gpio=gpio, uncertainty_s=0.5 * (after - before),
+                    )
+                    if run.halt.wait(duration):
+                        self.led.set(False)
+                        run.recording.led_flash(burst, "CANCELLED", local_clock(), trigger=trigger, gpio=gpio)
+                        return None
+                self.led.set(False)
+                finished = local_clock()
+                run.recording.led_flash(burst, "END", finished, trigger=trigger, gpio=gpio)
+                run.led_bursts += 1
+                run.last_blink_at = finished
+                run.last_blink_restarts = run.restarts
+                run.recording.event("led_sync_burst", f"{burst} ({trigger})")
+                return {"burst": burst, "trigger": trigger, "node": self.name, "node_clock": finished, "gpio": gpio}
+            finally:
+                try:
+                    self.led.set(False)
+                except Exception:
+                    pass
+                run.recording.save()
 
     # -- threads -------------------------------------------------------------
     def _receive(self, run):
@@ -426,6 +703,8 @@ class Node:
                 except OSError:
                     run.preview_errors += 1
             if frames:
+                if run.first_frame_at is None:
+                    run.first_frame_at = arrival
                 run.recent.extend(f.arrival for f in frames)
                 if run.outlet is not None:
                     for frame in frames:
@@ -446,17 +725,37 @@ class Node:
                 return
 
     def _monitor(self, run):
-        while not run.halt.wait(5):
-            run.recording.save()
-            reason = None
-            if self.disk_free() < self.min_free:
-                reason = "storage almost full"
-            elif local_clock() - run.started > self.max_seconds:
-                reason = "maximum recording length reached"
-            if reason:
-                run.recording.event("auto_stop", reason)
-                threading.Thread(target=self.stop, args=(reason,), daemon=True).start()
-                return
+        next_save = local_clock() + 5.0
+        while not run.halt.wait(0.5):
+            now = local_clock()
+            if self.led is not None and run.first_frame_at is not None:
+                trigger = None
+                if run.last_blink_at is None and now - run.first_frame_at >= self.led_start_delay:
+                    trigger = "start"
+                elif (run.restarts > run.last_blink_restarts
+                      and now - run.last_data < 1.0
+                      and (run.last_blink_at is None or now - run.last_blink_at >= self.led_start_delay)):
+                    trigger = "restart"
+                elif (self.led_interval > 0 and run.last_blink_at is not None
+                      and now - run.last_blink_at >= self.led_interval):
+                    trigger = "periodic"
+                if trigger is not None:
+                    try:
+                        self._run_blink(run, trigger)
+                    except Exception as exc:
+                        run.recording.event("led_blink_failed", exc)
+            if now >= next_save:
+                run.recording.save()
+                next_save = now + 5.0
+                reason = None
+                if self.disk_free() < self.min_free:
+                    reason = "storage almost full"
+                elif now - run.started > self.max_seconds:
+                    reason = "maximum recording length reached"
+                if reason:
+                    run.recording.event("auto_stop", reason)
+                    threading.Thread(target=self.stop, args=(reason,), daemon=True).start()
+                    return
 
     # -- reporting -----------------------------------------------------------
     def status(self):
@@ -464,6 +763,7 @@ class Node:
             run = self.run
         status = {"node": self.name, "version": VERSION, "state": "recording" if run else "idle",
                   "clock": local_clock(), "lsl": LSL_ERROR is None, "lsl_error": LSL_ERROR,
+                  "led": self.led_info, "led_roi": self.led_roi,
                   "disk_free_gb": round(self.disk_free() / 1e9, 2), "camera": self.source.describe(),
                   "last_recording": self.last_summary}
         if run is not None:
@@ -474,7 +774,7 @@ class Node:
                 "elapsed_s": round(now - run.started, 1), "fps": round(len(recent) / window, 1) if window > 0 else 0.,
                 "last_data_age_s": round(now - run.last_data, 2), "stream": run.indexer.stats(),
                 "preview": list(run.preview) if run.preview else None, "preview_errors": run.preview_errors,
-                "camera_restarts": run.restarts}
+                "camera_restarts": run.restarts, "led_bursts": run.led_bursts}
         return status
 
     def recordings(self):
@@ -542,6 +842,8 @@ class Handler(BaseHTTPRequestHandler):
                 host = query.get("preview_host") or self.client_address[0]
                 return self._json(200, self.node.start(query.get("session"), query.get("slot", ""),
                                                        host, query.get("preview_port")))
+            if url.path == "/blink":
+                return self._json(200, {"blink": self.node.blink(query.get("reason", "manual"))})
             if url.path == "/stop":
                 return self._json(200, {"stopped": self.node.stop() or None})
             return self._json(404, {"error": "not found"})
@@ -578,10 +880,64 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(block)
 
 
+class ClockEchoServer:
+    """Lightweight UDP clock echo alongside HTTP for sub-ms RTT offset probes.
+
+    Protocol: client sends an 8-byte nonce; node replies immediately with
+    `nonce + <d local_clock()` (16 bytes), avoiding TCP/HTTP/JSON overhead.
+    """
+
+    def __init__(self, host, port):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, port))
+        self.sock.settimeout(0.25)
+        self.port = self.sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, name="ClockEcho", daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(64)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) == 8:
+                try:
+                    self.sock.sendto(data + struct.pack("<d", local_clock()), addr)
+                except OSError:
+                    pass
+
+    def close(self):
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=1.0)
+
+
 def make_server(node, host="0.0.0.0", port=8000):
     handler = type("NodeHandler", (Handler,), {"node": node})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
+    actual_port = server.server_address[1]
+    try:
+        echo = ClockEchoServer(host, actual_port)
+    except OSError:
+        echo = None
+    server.clock_echo = echo
+    original_close = server.server_close
+
+    def close_all():
+        if echo is not None:
+            echo.close()
+        original_close()
+
+    server.server_close = close_all
     return server
 
 
@@ -598,10 +954,25 @@ def parse_args(argv=None):
     parser.add_argument("--stall-timeout", type=float, default=10, help="restart webcam mode after this many silent seconds")
     parser.add_argument("--max-hours", type=float, default=8, help="stop automatically after this long")
     parser.add_argument("--min-free-gb", type=float, default=2, help="stop before the card is completely full")
+    parser.add_argument("--led-gpio", type=int, default=DEFAULT_LED_GPIO,
+                        help=f"BCM GPIO pin driving this node's sync LED (default: {DEFAULT_LED_GPIO})")
+    parser.add_argument("--no-led", action="store_true", help="disable the per-node GPIO sync LED")
+    parser.add_argument("--led-active-low", action="store_true", help="invert LED GPIO polarity (common-anode wiring)")
+    parser.add_argument("--led-interval", type=float, default=900,
+                        help="seconds between automatic periodic LED sync bursts (default: 900 = 15 min; 0 disables)")
+    parser.add_argument("--led-start-delay", type=float, default=3.0,
+                        help="seconds after first frames (or camera restart) before auto-blinking the LED")
+    parser.add_argument("--led-roi", help="optional fixed corner LED box in pixels: x,y,w,h")
     parser.add_argument("--simulate", type=Path, help="replay this MPEG-TS file instead of using a camera")
     args = parser.parse_args(argv)
     if not NAME_RE.match(args.name):
         parser.error("--name may contain only letters, digits, '.', '-' and '_'")
+    if args.led_interval < 0 or args.led_start_delay < 0:
+        parser.error("--led-interval and --led-start-delay must be nonnegative")
+    try:
+        args.led_roi = parse_roi(args.led_roi)
+    except ValueError as exc:
+        parser.error(f"--led-roi: {exc}")
     return args
 
 
@@ -609,8 +980,12 @@ def main(argv=None):
     args = parse_args(argv)
     source = (SimulatedSource(args.simulate, args.camera_port) if args.simulate else
               GoProUsbSource(args.camera_port, args.resolution, args.fov, args.serial))
+    pin = None if args.no_led else args.led_gpio
+    led, led_info = open_led(pin, active_low=args.led_active_low, simulate=bool(args.simulate))
     node = Node(args.name, args.data_dir, source, args.camera_port, args.segment_minutes,
-                args.stall_timeout, args.max_hours, args.min_free_gb)
+                args.stall_timeout, args.max_hours, args.min_free_gb,
+                led=led, led_info=led_info, led_interval=args.led_interval,
+                led_start_delay=args.led_start_delay, led_roi=args.led_roi)
     server = make_server(node, port=args.http_port)
     finished = threading.Event()
 
@@ -621,12 +996,14 @@ def main(argv=None):
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print(f"GoPro node '{args.name}' listening on port {args.http_port}; recordings in {args.data_dir}"
+    led_msg = (f"LED sync on GPIO {led_info['gpio']} ({led_info['backend']})"
+               if led_info.get("enabled") else f"LED sync off ({led_info.get('reason', 'disabled')})")
+    print(f"GoPro node '{args.name}' listening on port {args.http_port}; recordings in {args.data_dir}; {led_msg}"
           + ("" if LSL_ERROR is None else f"\nLSL unavailable ({LSL_ERROR}); recording still works"), flush=True)
     try:
         server.serve_forever()
     finally:
-        node.stop("node shutdown")
+        node.close()
         server.server_close()
     return 0
 

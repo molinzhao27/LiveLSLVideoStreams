@@ -123,10 +123,58 @@ class GoProNodeTests(unittest.TestCase):
 
     def test_clock_endpoint_reports_node_clock(self):
         from gopro_node import local_clock
+        from node_client import NodeClient, measure_offset
         before = local_clock()
         value = self.json("GET", "/clock")["clock"]
         self.assertGreaterEqual(value, before)
         self.assertLessEqual(value, local_clock())
+        client = NodeClient("127.0.0.1", self.server.server_address[1])
+        offset, trip, _ = measure_offset(client, local_clock)
+        self.assertLess(abs(offset), 0.05)
+        self.assertLess(trip, 0.1)
+        # Falls back cleanly to HTTP when UDP echo is closed.
+        self.server.clock_echo.close()
+        offset_http, trip_http, _ = measure_offset(client, local_clock, count=3)
+        self.assertLess(abs(offset_http), 0.05)
+        self.assertLess(trip_http, 0.2)
+
+    def test_per_node_led_auto_blinks_on_start_and_manual_endpoint(self):
+        from gopro_node import SimulatedLed
+        led = SimulatedLed(pin=17)
+        self.node.led = led
+        self.node.led_info = led.describe()
+        self.node.led_start_delay = 0.05
+        self.node.led_interval = 0.0
+        self.node.led_durations = (0.03, 0.03, 0.04, 0.03, 0.05, 0.03)
+        self.node.led_roi = [4, 4, 16, 16]
+        status = self.start()
+        self.assertTrue(status["led"]["enabled"])
+        self.assertEqual(status["led"]["gpio"], 17)
+        # Wait for automatic start LED burst to complete.
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            self.drain_preview(0.15)
+            live = self.json("GET", "/status")["recording"]
+            if live.get("led_bursts", 0) >= 1:
+                break
+        self.assertGreaterEqual(self.json("GET", "/status")["recording"]["led_bursts"], 1)
+        # Trigger an explicit manual burst over HTTP POST /blink.
+        reply = self.json("POST", "/blink?reason=manual_check")["blink"]
+        self.assertEqual(reply["trigger"], "manual_check")
+        self.assertEqual(reply["gpio"], 17)
+        summary = self.json("POST", "/stop")["stopped"]
+        self.assertFalse(led.state)  # LED always left OFF after stop
+        meta = json.loads((self.root / "data" / summary["recording_id"] / "node.json").read_text())
+        self.assertEqual(meta["led_roi"], [4, 4, 16, 16])
+        self.assertEqual(meta["stream_stats"]["led_bursts"], 2)
+        triggers = {e["trigger"] for e in meta["led_flashes"]}
+        self.assertEqual(triggers, {"start", "manual_check"})
+        # Each burst has all 6 ON/OFF edges.
+        bursts = list(dict.fromkeys(e["burst"] for e in meta["led_flashes"]))
+        self.assertEqual(len(bursts), 2)
+        for bid in bursts:
+            phases = [e["phase"] for e in meta["led_flashes"] if e["burst"] == bid]
+            self.assertEqual(phases, ["BEGIN", "ON_1", "OFF_1", "ON_2", "OFF_2", "ON_3", "OFF_3", "END"])
 
 
 if __name__ == "__main__":

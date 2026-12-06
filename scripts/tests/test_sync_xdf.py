@@ -110,6 +110,8 @@ class SyncXdfTests(unittest.TestCase):
             synced, _ = pyxdf.load_xdf(str(output), synchronize_clocks=False, dejitter_timestamps=False)
             self.assertEqual(len(synced), len(before)+1)
             added = next(s for s in synced if s["info"]["name"] == ["GoPro_2_n1_Frames"])
+            self.assertNotIn("float64", added["footer"]["info"]["measured_srate"][0])
+            self.assertGreater(float(added["footer"]["info"]["measured_srate"][0]), 0)
             np.testing.assert_allclose(added["time_stamps"], target, rtol=0, atol=1e-9)
             np.testing.assert_allclose(added["time_series"][:, 0], np.arange(6))
             np.testing.assert_allclose(added["time_series"][:, 1], 10+np.arange(6)/30)

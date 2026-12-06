@@ -27,10 +27,12 @@ import numpy as np
 
 from session_layout import PACKAGE_ROOT, manifest_path, raw_directory, raw_file, session_root, update_manifest
 from session_lock import locked_session
-from clock_fit import drift_ppm, rolling, smooth_offsets
+from clock_fit import ClockMap, resolve_clock_times, rolling
 from ts_frames import PTS_HZ, PTS_WRAP
 
-ENVELOPE_FRAMES = 151      # ~5 s at 30 fps for the minimum-delay envelope
+ENVELOPE_FRAMES = 151      # ~5 s at 30 fps for short segments
+ENVELOPE_BLOCK_SECONDS = 15.0  # block width for long-segment drift-aware lower envelope
+LONG_SEGMENT_FRAMES = 1800     # ~60 s at 30 fps
 DISCONTINUITY_SECONDS = 2  # camera clock jumps larger than this start a new timing segment
 
 
@@ -124,10 +126,17 @@ def remux(segments, output, log_pts, log_arrival):
                         continue
                     started = True
                     # Match the frame log in stream order by the 33-bit camera PTS.
+                    # Try a tight local window first, then widen on a miss so a
+                    # multi-second burst of corrupt/dropped TS packets cannot
+                    # permanently desync the cursor for the rest of a long recording.
                     ticks, when = None, math.nan
-                    for j in range(cursor, min(cursor + 60, len(log_pts))):
-                        if log_pts[j] % PTS_WRAP == packet.pts % PTS_WRAP:
-                            ticks, when, cursor = int(log_pts[j]), float(log_arrival[j]), j + 1
+                    target_pts = packet.pts % PTS_WRAP
+                    for limit in (cursor + 60, cursor + 600):
+                        for j in range(cursor, min(limit, len(log_pts))):
+                            if log_pts[j] % PTS_WRAP == target_pts:
+                                ticks, when, cursor = int(log_pts[j]), float(log_arrival[j]), j + 1
+                                break
+                        if ticks is not None:
                             break
                     if ticks is None:
                         unmatched += 1
@@ -165,6 +174,10 @@ def node_times(camera_ticks, arrival):
 
     A camera restart resets its clock, so timing segments split wherever the
     camera clock steps backwards or jumps forward by more than a couple of seconds.
+    On long segments (>= ~60 s), block minima over 15 s windows are smoothed with
+    a Theil-Sen detrended running median (~75 s bandwidth) so multi-second USB or
+    encoder buffering surges do not warp the camera's 90 kHz frame spacing while
+    slow crystal drift between the GoPro and Pi is still followed.
     """
     seconds = camera_ticks / PTS_HZ
     times = np.full(len(seconds), math.nan)
@@ -172,16 +185,33 @@ def node_times(camera_ticks, arrival):
     breaks = np.flatnonzero((steps <= 0) | (steps > DISCONTINUITY_SECONDS)) + 1
     jitter = []
     for part in np.split(np.arange(len(seconds)), breaks):
-        delay = arrival[part] - seconds[part]
+        part_sec = seconds[part]
+        delay = arrival[part] - part_sec
         known = np.isfinite(delay)
         if not known.any():
             raise ValueError("A camera timing segment has no node arrival times")
-        filled = np.where(known, delay, np.inf)
-        window = min(ENVELOPE_FRAMES, len(part) | 1)
-        floor = rolling(filled, window, np.min)
-        floor = np.where(np.isfinite(floor), floor, np.min(delay[known]))
-        smooth = rolling(floor, window, np.mean)
-        times[part] = seconds[part] + smooth
+        if len(part) >= LONG_SEGMENT_FRAMES and (part_sec[-1] - part_sec[0]) >= 3 * ENVELOPE_BLOCK_SECONDS:
+            bins = np.floor((part_sec - part_sec[0]) / ENVELOPE_BLOCK_SECONDS).astype(int)
+            centers, floors = [], []
+            for b in np.unique(bins):
+                inside = (bins == b) & known
+                if np.any(inside):
+                    idx = np.flatnonzero(inside)
+                    min_pos = idx[int(np.argmin(delay[inside]))]
+                    centers.append(float(part_sec[min_pos]))
+                    floors.append(float(delay[min_pos]))
+            if len(centers) >= 3:
+                env_map = ClockMap.from_measurements(centers, floors, axis="source", window=5)
+                smooth = env_map.offset_at(part_sec)
+            else:
+                smooth = np.full(len(part), float(np.min(delay[known])))
+        else:
+            filled = np.where(known, delay, np.inf)
+            window = min(ENVELOPE_FRAMES, len(part) | 1)
+            floor = rolling(filled, window, np.min)
+            floor = np.where(np.isfinite(floor), floor, np.min(delay[known]))
+            smooth = rolling(floor, window, np.mean)
+        times[part] = part_sec + smooth
         jitter.append((delay - smooth)[known])
     jitter = np.concatenate(jitter)
     return times, {"timing_segments": len(breaks) + 1,
@@ -191,31 +221,37 @@ def node_times(camera_ticks, arrival):
 
 
 def clock_points(streams, node, slot, recording_id):
-    """Laptop-minus-node offsets measured during the session: LSL first, else HTTP pings."""
+    """Laptop-minus-node offsets measured during the session: LSL first, else clock pings."""
     lsl = next((s for s in streams if f"gopro-node-{node}-{recording_id}" == s["info"].get("source_id", [""])[0]), None)
     if lsl is not None and len(lsl.get("clock_values", [])) >= 3:
-        # This recorder stores collection times on the laptop clock.
-        return (np.asarray(lsl["clock_times"], dtype=float), np.asarray(lsl["clock_values"], dtype=float),
-                "LSL clock offsets of the node frame stream")
+        offsets = np.asarray(lsl["clock_values"], dtype=float)
+        sender_times = resolve_clock_times(lsl["clock_times"], offsets, lsl.get("time_stamps", []))
+        return (sender_times, offsets, None, "source", "LSL clock offsets of the node frame stream")
     ping = next((s for s in streams if s["info"]["name"][0] == f"{slot}_NodeClock"), None)
     if ping is not None and len(ping["time_stamps"]) >= 2:
         values = np.asarray(ping["time_series"], dtype=float)
-        return np.asarray(ping["time_stamps"], dtype=float), values[:, 0], "Laptop HTTP clock pings (fastest of 8 every 10 s)"
+        trips = values[:, 1] if values.ndim == 2 and values.shape[1] >= 2 else None
+        return (np.asarray(ping["time_stamps"], dtype=float), values[:, 0], trips, "target",
+                "Laptop HTTP/UDP clock pings (fastest of 8 every 10 s)")
     raise ValueError(f"{slot}: no node clock measurements in the session XDF; cannot place frames on the session clock")
 
 
-def laptop_times(node_clock, measured_at, offsets):
-    """Map node-clock times with smoothed offsets (drift trend + running median, robust to Wi-Fi spikes)."""
-    order = np.argsort(measured_at)
-    measured_at, offsets = measured_at[order], offsets[order]
-    smooth = smooth_offsets(measured_at, offsets)
-    node_axis = measured_at - smooth
-    if np.any(np.diff(node_axis) <= 0):
-        raise ValueError("Node clock measurements go backwards; was the node restarted mid-session?")
-    mapped = node_clock + np.interp(node_clock, node_axis, smooth)
-    return mapped, {"measurements": len(offsets), "drift_ppm": round(drift_ppm(measured_at, offsets), 3),
-                    "offset_spread_ms": round(float(np.std(offsets - smooth)) * 1000, 3),
-                    "first_measurement": float(measured_at[0]), "last_measurement": float(measured_at[-1])}
+def laptop_times(node_clock, measured_at, offsets, round_trips=None, axis="target"):
+    """Map node-clock times with RTT-filtered, Theil-Sen detrended smoothed offsets."""
+    try:
+        clock_map = ClockMap.from_measurements(measured_at, offsets, axis=axis, round_trips=round_trips)
+    except ValueError as exc:
+        if "backwards" in str(exc):
+            raise ValueError("Node clock measurements go backwards; was the node restarted mid-session?") from exc
+        raise
+    mapped = clock_map(node_clock)
+    info = {"measurements": len(clock_map.source), "raw_measurements": clock_map.raw_count,
+            "rtt_filtered": clock_map.rtt_filtered, "drift_ppm": round(clock_map.drift_ppm, 3),
+            "offset_spread_ms": round(clock_map.spread_ms, 3),
+            "first_measurement": clock_map.target_first, "last_measurement": clock_map.target_last}
+    if clock_map.median_rtt_ms is not None:
+        info["median_round_trip_ms"] = clock_map.median_rtt_ms
+    return mapped, info, clock_map
 
 
 def collect_files(node_entry, destination, from_dir=None):
@@ -271,11 +307,12 @@ def ingest_node(root, node_entry, streams, from_dir=None, verify=False):
         order = np.argsort(timing[:, 2], kind="stable")  # presentation order in the MP4
         ticks, arrival = timing[order, 0], timing[order, 1]
         node_clock, envelope = node_times(ticks, arrival)
-        measured_at, offsets, source = clock_points(streams, node, slot, recording_id)
-        stamps, mapping = laptop_times(node_clock, measured_at, offsets)
+        measured_at, offsets, round_trips, axis, source = clock_points(streams, node, slot, recording_id)
+        stamps, mapping, clock_map = laptop_times(node_clock, measured_at, offsets,
+                                                  round_trips=round_trips, axis=axis)
         if not np.isfinite(stamps).all() or np.any(np.diff(stamps) <= 0):
             raise ValueError(f"{name}: mapped frame times are not strictly increasing")
-        arrival_lsl = np.where(np.isfinite(arrival), arrival + np.interp(arrival, measured_at - offsets, offsets), math.nan)
+        arrival_lsl = np.where(np.isfinite(arrival), clock_map(np.where(np.isfinite(arrival), arrival, 0.0)), math.nan)
         capture = cv2.VideoCapture(str(temporary))
         listed = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         decoded = None
@@ -304,20 +341,48 @@ def ingest_node(root, node_entry, streams, from_dir=None, verify=False):
     period = float(np.median(np.diff(ticks))) / PTS_HZ if len(ticks) > 1 else 1 / 30
     coverage = {"frames_before_first_measurement_s": round(max(0., mapping["first_measurement"] - stamps[0]), 1),
                 "frames_after_last_measurement_s": round(max(0., stamps[-1] - mapping["last_measurement"]), 1)}
-    return {"name": name, "file": video_name, "frame_times": name + ".frames.csv", "fps": round(1 / period, 3),
-            "frames": len(stamps), "camera_slot": slot, "camera": (meta.get("camera") or {}).get("label"),
-            "node": node, "node_recording_id": recording_id, "frame_clock_in_xdf": False,
-            "timing": {"method": "camera PTS + node minimum-delay envelope + node-to-laptop clock offsets",
-                       "clock_source": source, **mapping, **envelope, **remux_report, **coverage,
-                       "node_stream_stats": stream_stats, "files": origin,
-                       "note": "Fixed camera/USB delay remains; flash calibration measures it"}}
+    # Map per-node GPIO LED sync events from the Pi's clock onto the session LSL clock.
+    led_flashes = []
+    for ev in meta.get("led_flashes", []):
+        node_t = ev.get("node_clock")
+        if node_t is None or not math.isfinite(float(node_t)):
+            continue
+        mapped_t = float(clock_map([float(node_t)])[0])
+        led_flashes.append({
+            "burst": ev["burst"],
+            "phase": ev["phase"],
+            "lsl_timestamp": mapped_t,
+            "node_clock": float(node_t),
+            "trigger": ev.get("trigger", "auto"),
+            "gpio": ev.get("gpio"),
+            "uncertainty_s": ev.get("uncertainty_s", 0.0),
+        })
+    led_roi = node_entry.get("led_roi") or meta.get("led_roi")
+    video = {"name": name, "file": video_name, "frame_times": name + ".frames.csv", "fps": round(1 / period, 3),
+             "frames": len(stamps), "camera_slot": slot, "camera": (meta.get("camera") or {}).get("label"),
+             "node": node, "node_recording_id": recording_id, "frame_clock_in_xdf": False,
+             "timing": {"method": "camera PTS + node minimum-delay envelope + node-to-laptop clock offsets",
+                        "clock_source": source, **mapping, **envelope, **remux_report, **coverage,
+                        "node_stream_stats": stream_stats, "files": origin,
+                        "note": ("Fixed camera/USB delay remains; per-node GPIO LED calibration measures it"
+                                 if led_flashes else "Fixed camera/USB delay remains; flash calibration measures it")}}
+    if meta.get("led") is not None:
+        video["led"] = meta["led"]
+    if led_roi is not None:
+        video["led_roi"] = list(led_roi)
+    if node_entry.get("neon_reference"):
+        video["neon_reference"] = True
+    if led_flashes:
+        video["led_flashes"] = led_flashes
+    return video
 
 
 def run_exports(root):
     """The exports a normal session runs on Stop, now that camera videos are present."""
     manifest = json.loads(manifest_path(root).read_text(encoding="utf-8"))
     calibrated = False
-    if manifest.get("sync_flashes"):
+    has_led_flashes = any(v.get("led_flashes") for v in manifest.get("videos", []))
+    if manifest.get("sync_flashes") or has_led_flashes:
         try:
             from calibrate_sync import calibrate_session
             calibrate_session(root, automatic=True)

@@ -1,6 +1,9 @@
 # Raspberry Pi camera node (scripts/gopro_node.py). No video decoding happens on the Pi.
 requests
 psutil
+# Per-node GPIO LED sync (Pi 5 RP1, Pi 3 A+, Pi Zero 2 W). On Raspberry Pi OS
+# Bookworm, `sudo apt install python3-lgpio` (or pip install lgpio) provides it.
+lgpio
 # Optional: frame-time LSL stream. Without liblsl the node still records and
-# the laptop's HTTP clock pings place the frames on the session clock.
+# the laptop's UDP/HTTP clock probes place the frames on the session clock.
 pylsl

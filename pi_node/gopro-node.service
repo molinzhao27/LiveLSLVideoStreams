@@ -9,7 +9,7 @@ Wants=network-online.target
 [Service]
 User=pi
 WorkingDirectory=/home/pi/LiveLSLVideoStreams
-ExecStart=/home/pi/LiveLSLVideoStreams/.venv/bin/python scripts/gopro_node.py --name cam1
+ExecStart=/home/pi/LiveLSLVideoStreams/.venv/bin/python scripts/gopro_node.py --name cam1 --led-gpio 17 --led-interval 900
 # SIGTERM lets the node close its files cleanly before power-off.
 KillSignal=SIGTERM
 TimeoutStopSec=30

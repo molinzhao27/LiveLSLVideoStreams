@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
+import struct
 from pathlib import Path
 
 import requests
@@ -23,8 +26,16 @@ def load_nodes(path=DEFAULT_NODES_CONFIG):
     for entry in config.get("nodes", []):
         if not entry.get("address") or not entry.get("name"):
             raise ValueError(f"{path}: every node needs a name and an address")
-        nodes.append({"name": str(entry["name"]), "address": str(entry["address"]),
-                      "port": int(entry.get("port", port))})
+        item = {"name": str(entry["name"]), "address": str(entry["address"]),
+                "port": int(entry.get("port", port))}
+        if entry.get("led_roi") is not None:
+            roi = [int(v) for v in entry["led_roi"]]
+            if len(roi) != 4 or roi[0] < 0 or roi[1] < 0 or roi[2] < 4 or roi[3] < 4:
+                raise ValueError(f"{path}: {item['name']} led_roi must be [x, y, w, h] with w, h >= 4")
+            item["led_roi"] = roi
+        if entry.get("neon_reference"):
+            item["neon_reference"] = True
+        nodes.append(item)
     if not nodes:
         raise ValueError(f"{path}: no nodes listed")
     if len({n["name"] for n in nodes}) != len(nodes):
@@ -36,6 +47,8 @@ class NodeClient:
     """One client per thread: requests sessions are not shared between threads."""
 
     def __init__(self, address, port=8000, timeout=5.):
+        self.address = address
+        self.port = int(port)
         self.base = f"http://{address}:{port}"
         self.timeout = timeout
         self.http = requests.Session()
@@ -60,6 +73,9 @@ class NodeClient:
 
     def stop(self):
         return self._call("POST", "/stop").get("stopped")
+
+    def blink(self, reason="manual"):
+        return self._call("POST", "/blink", reason=reason).get("blink")
 
     def status(self):
         return self._call("GET", "/status")
@@ -94,8 +110,45 @@ class NodeClient:
         return have
 
 
+def _measure_offset_udp(address, port, local_clock, count=8, timeout=0.15):
+    """Low-jitter UDP clock echo probe; returns None if UDP echo is unavailable."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    best = None
+    try:
+        for _ in range(count):
+            nonce = os.urandom(8)
+            before = local_clock()
+            sock.sendto(nonce, (address, int(port)))
+            try:
+                reply, _ = sock.recvfrom(64)
+            except OSError:
+                if best is None:
+                    return None
+                continue
+            after = local_clock()
+            if len(reply) == 16 and reply[:8] == nonce:
+                node_time = struct.unpack_from("<d", reply, 8)[0]
+                trip = after - before
+                if best is None or trip < best[1]:
+                    best = ((before + after) / 2 - node_time, trip, (before + after) / 2)
+    finally:
+        sock.close()
+    return best
+
+
 def measure_offset(client, local_clock, count=8):
-    """Laptop-minus-node clock offset from the fastest of several HTTP round trips."""
+    """Laptop-minus-node clock offset from the fastest of several round trips.
+
+    Prefers the node's lightweight UDP clock echo for sub-ms RTT jitter, falling
+    back transparently to HTTP GET /clock if UDP echo is unreachable.
+    """
+    address = getattr(client, "address", None)
+    port = getattr(client, "port", None)
+    if isinstance(address, str) and isinstance(port, int) and port > 0:
+        udp = _measure_offset_udp(address, port, local_clock, count=count)
+        if udp is not None:
+            return udp
     best = None
     for _ in range(count):
         before = local_clock()

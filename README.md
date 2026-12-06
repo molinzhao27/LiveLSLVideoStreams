@@ -8,16 +8,34 @@ gaze data panel alongside the camera tiles when those streams were recorded.
 
 ## Start recording
 
-On this computer, double-click **Start Recording.bat** in this folder. It opens
-PowerShell and starts the live view with the saved Neon gaze overlay enabled.
-Point every camera at the same screen and press **SYNC FLASH** while recording.
-Press **Stop** in the live view and wait for calibration and exports to finish.
+### Main setup: Wireless Raspberry Pi camera nodes + per-node GPIO LED sync
 
-**Wireless cameras:** with a Raspberry Pi recording each GoPro, double-click
-**Start Recording (Camera Nodes).bat** instead, and **Collect Camera Videos.bat**
-after Stop. Setup, wiring and network: [PI_NODE_SETUP.md](PI_NODE_SETUP.md).
-To put the Neon phone's own full recording on the session clock afterwards,
-drag its folder onto **Sync Neon Recording.bat** (see SESSION_README.md).
+Each GoPro is recorded locally by its own Raspberry Pi over USB, with a tiny
+GPIO-driven sync LED (GPIO17 / Pin 11, routed to a corner of the camera's lens
+bezel via a 1 mm optical fiber or mini shroud) that blinks a coded 3-pulse
+sequence automatically on start, after any camera restart, and every 15 minutes.
+**No screen flash is needed** for the room cameras.
+
+1. Power the camera nodes and open Neon Companion on the recording Wi-Fi.
+2. Double-click **Start Recording (Camera Nodes).bat**. The laptop shows live
+   previews, logs Cyton/LSL streams and clock offsets, and records Neon. Click
+   **BLINK NODE LEDS** anytime if you want an extra on-demand burst (for
+   example while the Neon wearer glances briefly at Node 1's LED).
+3. Press **Stop** in the live view.
+4. Double-click **Collect Camera Videos.bat** to download the node recordings,
+   remux without re-encoding, automatically calibrate from each node's LED
+   timestamps, and export `sync_streams.xdf` and `combined.mp4`.
+5. To put the Neon phone's own full recording on the session clock afterwards,
+   drag its folder onto **Sync Neon Recording.bat** (see SESSION_README.md).
+
+Setup, GPIO LED wiring, and network: [PI_NODE_SETUP.md](PI_NODE_SETUP.md).
+
+### Desk / wired USB fallback (screen flash)
+
+With GoPros plugged directly into the laptop over USB instead of Raspberry Pi
+nodes, double-click **Start Recording.bat**, point every camera at the laptop
+screen and press **SYNC FLASH** while recording, then press **Stop** and wait
+for automatic calibration and exports to finish.
 
 New sessions save under **LiveLSLVideoStreams/recordings/**. Existing recordings
 in the parent folder remain there. The app accepts `--out-dir` to use another

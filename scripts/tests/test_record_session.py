@@ -805,6 +805,138 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(streams["Neon_Scene_Frames"]["time_series"][0, 1], 1234.6)
             self.assertGreater(streams["Neon_Scene_Frames"]["time_stamps"][0], 1234.6)
 
+    def test_external_lsl_writes_standard_sender_clock_offsets_for_pyxdf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            inlet = MagicMock()
+            # Remote sender at t=10..110 s, laptop at +100,000 s with 50 ppm drift.
+            remote_samples = np.array([10.0, 60.0, 110.0])
+            offset_base, drift = 100_000.0, 50e-6
+            def true_offset(t_remote):
+                return offset_base + drift * t_remote
+            state = {"t_remote": 10.0}
+            def fake_local_clock():
+                t = state["t_remote"]
+                return t + true_offset(t)
+            inlet.time_correction.side_effect = lambda **kw: true_offset(state["t_remote"])
+            pulls = 0
+            def pull(**kwargs):
+                nonlocal pulls
+                pulls += 1
+                if pulls == 1:
+                    t = remote_samples[0]
+                    state["t_remote"] = remote_samples[1]
+                    return [[1.0]], [t]
+                if pulls == 2:
+                    t = remote_samples[1]
+                    state["t_remote"] = remote_samples[2]
+                    return [[2.0]], [t]
+                t = remote_samples[2]
+                session.stop.set()
+                return [[3.0]], [t]
+            inlet.pull_chunk.side_effect = pull
+            try:
+                with patch.object(app, "local_clock", side_effect=fake_local_clock):
+                    self.assertEqual(self.run_mock_lsl(session, [inlet]), [])
+            finally:
+                session.close()
+            # Verify raw clock_times are on the sender clock (~10, 60, 110), not ~100,010.
+            raw_ext = read_streams(session.raw_path / "streams.xdf")["TestExternal"]
+            self.assertLess(max(abs(ct - 60.0) for ct in raw_ext["clock_times"]), 60.0)
+            # Standard pyxdf clock sync MUST agree within <1 ms despite 100,000 s offset + 50 ppm drift!
+            synced, _ = pyxdf.load_xdf(str(session.raw_path / "streams.xdf"), synchronize_clocks=True, dejitter_timestamps=False)
+            ext = next(s for s in synced if s["info"]["name"][0] == "TestExternal")
+            expected = remote_samples + true_offset(remote_samples)
+            np.testing.assert_allclose(ext["time_stamps"], expected, rtol=0, atol=1e-3)
+
+    def test_neon_offset_loop_retries_transient_none(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--neon-address", "127.0.0.1",
+                                                  "--neon-offset-interval", "0.02"]))
+            device = MagicMock()
+            device.time_echo_port = 8081
+            device.recording_start.return_value = "rec"
+            good = MagicMock()
+            good.roundtrip_duration_ms.measurements = [4.0, 5.0, 6.0, 7.0]
+            good.time_offset_ms.measurements = [100.0, 100.5, 101.0, 102.0]
+            calls = 0
+            got_good = threading.Event()
+            def estimate(**kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return None  # transient Wi-Fi dropout must not permanently kill offset_loop
+                got_good.set()
+                return good
+            device.estimate_time_offset.side_effect = estimate
+            device.receive_gaze_datum.return_value = None
+            def receive_scene(**kwargs):
+                if got_good.wait(2.0):
+                    session.stop.set()
+                return None
+            device.receive_scene_video_frame.side_effect = receive_scene
+            with patch("pupil_labs.realtime_api.simple.Device", return_value=device):
+                try:
+                    app.neon_worker(session)
+                finally:
+                    session.close()
+            streams = read_streams(session.raw_path / "streams.xdf")
+            self.assertGreaterEqual(len(streams["Neon_ClockOffset"]["time_stamps"]), 1)
+
+    def test_gopro_node_conflict_stop_failure_retries_without_killing_worker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = app.Session(app.parse_args(["--out-dir", folder, "--no-combined-video"]))
+            session.manifest["gopro_nodes"] = []
+            session.args.node_preview_port = 8554
+            client = MagicMock()
+            client.start.side_effect = [app.NodeConflict("old session"), app.NodeConflict("old session"),
+                                        {"recording": {"recording_id": "new_rec"}, "camera": {}, "lsl": False}]
+            client.stop.side_effect = [ConnectionError("Wi-Fi blip"), {"session": "old"}, {"complete": True}]
+            capture = MagicMock()
+            capture.isOpened.side_effect = lambda: (session.stop.set(), False)[1]
+            with patch.object(app, "NodeClient", return_value=client), \
+                    patch("cv2.VideoCapture", return_value=capture), \
+                    patch.object(session, "spawn"), \
+                    patch.object(session.stop, "wait", return_value=False):
+                try:
+                    app.gopro_node_worker(session, {"name": "cam1", "address": "127.0.0.1", "port": 8000}, 0)
+                finally:
+                    session.close()
+            self.assertEqual(client.start.call_count, 3)
+            self.assertEqual(session.manifest["gopro_nodes"][0]["recording_id"], "new_rec")
+
+    def test_nodes_config_parses_led_roi_and_blink_nodes_triggers_all_active_nodes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = Path(folder) / "nodes.json"
+            cfg.write_text(json.dumps({"nodes": [
+                {"name": "cam1", "address": "192.168.50.11", "led_roi": [4, 4, 20, 20], "neon_reference": True},
+                {"name": "cam2", "address": "192.168.50.12"},
+            ]}))
+            args = app.parse_args(["--gopro-nodes", str(cfg), "--out-dir", folder, "--no-combined-video"])
+            self.assertEqual(args.node_list[0]["led_roi"], [4, 4, 20, 20])
+            self.assertTrue(args.node_list[0]["neon_reference"])
+            session = app.Session(args)
+            session.manifest["gopro_nodes"] = [
+                {"slot": "GoPro_1", "node": "cam1", "address": "127.0.0.1", "port": 8001, "recording_id": "r1"},
+                {"slot": "GoPro_2", "node": "cam2", "address": "127.0.0.1", "port": 8002, "recording_id": "r2"},
+            ]
+            blinked = []
+            done = threading.Event()
+            def fake_blink(self_client, reason="manual"):
+                blinked.append((self_client.port, reason))
+                if len(blinked) == 2:
+                    done.set()
+                return {"burst": f"b_{self_client.port}", "trigger": reason}
+            try:
+                with patch.object(app.NodeClient, "blink", fake_blink):
+                    session.blink_nodes(reason="lab_check")
+                    self.assertTrue(done.wait(3.0))
+            finally:
+                session.close()
+            self.assertEqual(sorted(blinked), [(8001, "lab_check"), (8002, "lab_check")])
+            events = read_streams(session.raw_path / "streams.xdf")["Session_Events"]["time_series"]
+            self.assertIn(["LED_SYNC_TRIGGER lab_check"], events)
+
 
 if __name__ == "__main__":
     unittest.main()

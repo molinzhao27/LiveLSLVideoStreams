@@ -73,7 +73,7 @@ def _plans(root, manifest, headers):
             continue
         raw, rows = read_frame_times(raw_file(root, video["frame_times"]), video["frames"])
         corrected, report = corrected_timestamps(root, video["file"], raw)
-        if report["mode"] != "measured_flash_correction":
+        if report["mode"] not in ("measured_flash_correction", "clock_synced_only"):
             raise ValueError(f"Missing video calibration: {video['file']}; run calibrate_sync.py first")
         if video.get("frame_clock_in_xdf") is False:
             # Timed after recording (camera node or phone recording): add its frame clock.
@@ -121,7 +121,7 @@ def _appended_chunks(sid, stream, report):
     footer = ET.Element("info")
     for key, value in (("first_timestamp", float(stamps[0])), ("last_timestamp", float(stamps[-1])),
                        ("sample_count", len(stamps)),
-                       ("measured_srate", len(stamps)/(stamps[-1]-stamps[0]) if len(stamps) > 1 else 0.)):
+                       ("measured_srate", float(len(stamps)/(stamps[-1]-stamps[0])) if len(stamps) > 1 else 0.)):
         ET.SubElement(footer, key).text = repr(value)
     yield 2, _xml_content(sid, info)
     yield 4, struct.pack("<Idd", sid, float(stamps[0]), 0.)

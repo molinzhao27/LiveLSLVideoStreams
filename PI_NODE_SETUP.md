@@ -18,6 +18,13 @@ A Wi-Fi drop therefore pauses the preview but never the recording. Diagrams:
 - Forwards the same packets to the laptop for the live view.
 - Restarts webcam mode if the camera is silent for 10 s, stops by itself after
   8 hours or below 2 GB free, and logs every such event in `node.json`.
+- Drives a **per-node GPIO sync LED** (`--led-gpio 17`, physical Pin 11 beside
+  GND Pin 9) that automatically blinks a non-periodic 3-pulse burst
+  (`180 / 240 / 300 ms`) 3 s after frames begin, after any camera restart, and
+  every 15 minutes (`--led-interval 900`), plus on demand via `POST /blink`
+  (**BLINK NODE LEDS** in the laptop live view). Every LED edge is stamped in
+  microseconds on the Pi's own clock in `node.json` — eliminating laptop LCD
+  display lag and removing the need to aim room cameras at a flashing screen.
 
 ## Wiring one node
 
@@ -26,7 +33,26 @@ power bank ─┬─ USB-C ─────────────► Raspberry 
             └─ USB ───────────────► powered USB hub (power input)
 Raspberry Pi USB-A ───────────────► hub
 hub port ─────────────────────────► GoPro HERO13 USB-C (battery removed)
+
+Raspberry Pi Pin 11 (GPIO17) ──[ 330 Ω ]──► 3 mm visible LED (+) ──► Pin 9 (GND)
+                                                │ (optional 1 mm PMMA optical fiber)
+                                                ▼
+                                     top corner of GoPro lens bezel
 ```
+
+- **Why visible (red/green/white), not IR:** stock GoPro HERO13 lenses have an
+  IR-cut filter that blocks 850/940 nm LEDs. A dim red or green LED coupled into
+  a 1 mm black-jacketed PMMA optical fiber (or tiny hooded LED right at the lens
+  corner) keeps stray light out of the hospital room while giving high contrast
+  in a fixed ~15×15 px corner patch.
+- **Electrical safety:** 3.3 V GPIO through a 330 Ω resistor draws only ~2–4 mA
+  (well under the Pi's 16 mA/pin limit). On Raspberry Pi 5 / Bookworm, install
+  `python3-lgpio` (or `pip install lgpio` — legacy `RPi.GPIO` does not support
+  the Pi 5 RP1 chip).
+- **Fixed corner ROI (optional):** once the fiber/shroud is mounted, you can set
+  `"led_roi": [x, y, w, h]` per node in `gopro_nodes.json` (or `--led-roi` on
+  the Pi) to skip automatic LED search completely. Without it, `calibrate_sync.py`
+  automatically locates the pulsing corner LED.
 
 The Pi's own USB ports supply only 0.6 A on a power bank (1.6 A with
 `usb_max_current_enable=1` in `/boot/firmware/config.txt`). GoPro asks for a
@@ -100,16 +126,22 @@ systems automatically disconnect unknown ones, which would look like random drop
    "Preview (recording on node)"; the status lines show the frame rate and size
    saved on each node. A node that is not reachable yet is retried every few
    seconds.
-3. Press **SYNC FLASH** with every camera and Neon seeing the screen. For long
-   sessions, repeat it every 30–60 minutes.
+3. Each node automatically blinks its GPIO LED 3 s after recording starts, after
+   any camera restart, and every 15 minutes — no screen flash is required for
+   the room cameras. Click **BLINK NODE LEDS** anytime for an extra manual burst
+   (if you want optical verification of Neon's scene offset too, set
+   `"neon_reference": true` on one node in `gopro_nodes.json` and have the
+   wearer glance at that node's LED during a burst; otherwise Neon stays
+   drift-synced via `Neon_ClockOffset`).
 4. Press **Stop**. The laptop stops the nodes, saves the session, and reminds you
    that the camera videos are still on the nodes.
 5. Double-click **Collect Camera Videos.bat** (on wall power for long sessions).
    It downloads each node's recording (resuming interrupted downloads), joins the
    segments into `raw/GoPro_<n>_<node>.mp4` **without re-encoding**, assigns
-   session timestamps, then runs calibration, the synced XDF and the combined
-   video exactly as a normal session would. With 4 cameras, a 5-hour session is
-   roughly 50 GB to download; copying the SD cards instead is also supported:
+   session timestamps, maps each node's `led_flashes` onto the session clock,
+   then runs automatic multi-burst LED calibration, `sync_streams.xdf`, and
+   `combined.mp4`. With 4 cameras, a 5-hour session is roughly 50 GB to
+   download; copying the SD cards instead is also supported:
 
    ```powershell
    python scripts/ingest_nodes.py recordings\SESSION --from-dir E:\gopro_node_recordings
@@ -121,20 +153,31 @@ stops the old recording (kept on the node) and notes it in the manifest.
 
 ## How frames get session timestamps
 
-1. **Camera clock.** Each frame's PTS is the camera's own frame clock, so frame
+1. **Camera clock.** Each frame's PTS is the camera's own 90 kHz frame clock, so frame
    spacing is exact even when packets arrive in bursts.
-2. **Pi clock.** The arrival times give the camera-to-Pi relation. Ingest uses the
-   minimum-delay envelope over 5-second windows, removing the Pi's scheduling jitter.
-3. **Laptop clock.** LSL measures the Pi-to-laptop clock offset every 5 s; the
-   laptop also pings each node over HTTP every 10 s as a fallback. Ingest removes
-   the drift trend, takes a running median (robust to Wi-Fi spikes), and maps
-   every frame onto the session clock. LSL quotes about 2 ms typical accuracy
-   on Wi-Fi; one frame at 30 fps is 33 ms.
+2. **Pi clock.** The arrival times give the camera-to-Pi relation. Ingest uses a
+   drift-aware minimum-delay envelope (15-second block minima smoothed with a
+   Theil–Sen detrended running median on long recordings), removing Pi scheduling
+   jitter and rejecting multi-second USB/encoder buffering surges while tracking
+   slow crystal drift.
+3. **Laptop clock.** LSL measures the Pi-to-laptop clock offset every 5 s (stored
+   using the standard XDF sender-clock convention so `pyxdf`, MNE, and EEGLAB
+   synchronize directly); the laptop also probes each node every 10 s using a
+   lightweight UDP clock echo on port 8000 (falling back to HTTP `/clock`).
+   Ingest rejects high-RTT Wi-Fi spikes, fits a Theil–Sen linear drift trend plus
+   running median, and extrapolates linearly along the drift slope outside the
+   measured span. LSL/UDP probes reach about 1–2 ms typical accuracy on Wi-Fi;
+   one frame at 30 fps is 33.3 ms.
 
 The remaining constant delay between exposure and arrival on the Pi (camera
-encoding and USB, roughly 200 ms) is what **SYNC FLASH** calibration measures.
-Each video's `timing` entry in `raw/session.json` reports the clock source, the
-drift in ppm, the arrival jitter, camera restarts, and any unmatched packets.
+encoding and USB, roughly 200 ms) is measured directly by each node's **GPIO
+sync LED** (microsecond hardware trigger, zero laptop LCD display lag). Because
+each node blinks automatically at start, after any camera restart, and every 15
+minutes, `calibrate_sync.py` fits every burst (`piecewise_bursts`) and verifies
+exposure stability across the whole session. Screen-flash calibration remains
+supported as a fallback when LEDs are disabled (`--no-led`). Each video's
+`timing` entry in `raw/session.json` reports the clock source, drift in ppm,
+RTT filtering, arrival jitter, camera restarts, and any unmatched packets.
 
 ## Files
 
