@@ -27,7 +27,7 @@ the Pi, and a GoPro without its battery stays off after a power dropout:
 don't change cables mid-session.
 
 Optional: a 3D-printed Pi case and node bracket saves roughly $15–75 per node.
-Design brief: [NODE_ENCLOSURE_SPEC.md](NODE_ENCLOSURE_SPEC.md).
+STL files and build guide: [cad/README.md](../cad/README.md).
 
 ## Shared items
 

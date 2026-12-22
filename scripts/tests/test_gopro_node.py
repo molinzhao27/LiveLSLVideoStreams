@@ -11,8 +11,9 @@ import urllib.request
 from pathlib import Path
 
 from gopro_node import Node, SimulatedSource, make_server
-from tests.ts_helpers import free_port, make_ts
 from ts_frames import index_files
+
+from tests.ts_helpers import free_port, make_ts
 
 
 class GoProNodeTests(unittest.TestCase):
@@ -57,7 +58,7 @@ class GoProNodeTests(unittest.TestCase):
         while time.monotonic() < deadline:
             try:
                 received += len(self.preview.recv(65536))
-            except socket.timeout:
+            except TimeoutError:
                 pass
         return received
 

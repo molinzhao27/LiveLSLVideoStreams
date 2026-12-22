@@ -4,7 +4,12 @@ import math
 import socket
 import time
 
-from neon_connection import DEFAULT_CONFIG, NETWORK_HELP, connect_neon, connection_settings
+from neon_connection import (
+    DEFAULT_CONFIG,
+    NETWORK_HELP,
+    connect_neon,
+    connection_settings,
+)
 
 
 def check_connection(address, port, duration=10, discovery_timeout=10):

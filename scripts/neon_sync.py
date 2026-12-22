@@ -33,7 +33,6 @@ import shutil
 from pathlib import Path
 
 import numpy as np
-
 from clock_fit import ClockMap
 from session_layout import manifest_path, raw_file, session_root, update_manifest
 from session_lock import locked_session

@@ -1,8 +1,13 @@
 import unittest
 
 import numpy as np
-
-from clock_fit import ClockMap, drift_ppm, filter_by_rtt, resolve_clock_times, smooth_offsets
+from clock_fit import (
+    ClockMap,
+    drift_ppm,
+    filter_by_rtt,
+    resolve_clock_times,
+    smooth_offsets,
+)
 
 
 class ClockFitTests(unittest.TestCase):

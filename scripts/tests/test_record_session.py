@@ -9,12 +9,12 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import matplotlib
+
 matplotlib.use("Agg")
 import numpy as np
 import pyxdf
-from pylsl import StreamInfo, StreamOutlet, local_clock
-
 import record_session as app
+from pylsl import StreamInfo, StreamOutlet, local_clock
 
 
 def read_streams(path):
@@ -243,7 +243,6 @@ class RecordingTests(unittest.TestCase):
 
             def receive(**kwargs):
                 session.stop.set()
-                return None
 
             device.receive_scene_video_frame.side_effect = receive
             try:
@@ -873,7 +872,6 @@ class RecordingTests(unittest.TestCase):
             def receive_scene(**kwargs):
                 if got_good.wait(2.0):
                     session.stop.set()
-                return None
             device.receive_scene_video_frame.side_effect = receive_scene
             with patch("pupil_labs.realtime_api.simple.Device", return_value=device):
                 try:

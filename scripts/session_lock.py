@@ -1,9 +1,9 @@
 """Serialize session exports across threads/processes without stale lock files."""
-from contextlib import contextmanager
 import errno
-from functools import wraps
 import os
 import threading
+from contextlib import contextmanager
+from functools import wraps
 
 
 class SessionBusyError(OSError):

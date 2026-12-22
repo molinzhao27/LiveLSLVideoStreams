@@ -1,9 +1,9 @@
-"""Measure start-flash offsets from a screen ROI in each original video.
+"""Measure optical flash offsets (per-node GPIO LED or screen flash) in each video.
 
-Run after recording: python scripts/calibrate_sync.py recordings/SESSION
-Select the flashing screen area in each shown camera frame, then press Enter.
-Two flashes estimate a fixed offset; the third checks it against a one-frame
-target. This validates the start burst only, not transport stability later on.
+Run after recording: python scripts/calibrate_sync.py recordings/SESSION --auto
+With per-node GPIO LED bursts or multiple screen-flash bursts, calibrates every
+detected burst (piecewise_bursts); omit --auto to select a screen ROI manually.
+Two pulses estimate a burst offset; the third checks it against a one-frame target.
 """
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ import csv
 import json
 from pathlib import Path
 
+import cv2
+import numpy as np
 from session_layout import calibration_path, manifest_path, raw_file, session_root
 from session_lock import locked_session
 from video_sync import read_frame_times
-
-import cv2
-import numpy as np
 
 
 def edge_fractions(brightness, indices):
@@ -36,7 +35,7 @@ def detect_flash_details(times, brightness, references, fps=30, max_delay=10, re
     and falling (OFF) edges are combined so symmetric brightness-threshold,
     gamma, or auto-exposure shifts cancel out.
     """
-    times, brightness, references = map(lambda x: np.asarray(x, dtype=float), (times, brightness, references))
+    times, brightness, references = (np.asarray(x, dtype=float) for x in (times, brightness, references))
     if len(references) != 3 or len(times) != len(brightness) or len(times) < 6:
         raise ValueError("Need three reference flashes and enough video frames")
     if not np.isfinite(fps) or fps <= 0 or not np.isfinite(max_delay) or max_delay <= 0:

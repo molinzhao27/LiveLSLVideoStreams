@@ -1,5 +1,5 @@
-import json
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
-
 from calibrate_sync import auto_screen_roi, calibrate_session, detect_flash_matches
 from combine_videos import combine_session
 from sync_xdf import export_synced_xdf

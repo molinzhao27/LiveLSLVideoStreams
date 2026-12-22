@@ -5,13 +5,13 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import matplotlib
-matplotlib.use("Agg")
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-import numpy as np
-from pylsl import local_clock
 
+matplotlib.use("Agg")
+import numpy as np
 import record_session as app
 from live_view import CameraImage, LiveViewer, trace_envelope
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from pylsl import local_clock
 
 
 class LiveViewerTests(unittest.TestCase):

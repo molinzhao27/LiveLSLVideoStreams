@@ -68,7 +68,7 @@ def _host_addresses() -> list[str]:
     return sorted(addresses)
 
 
-def discover_usb_cameras(timeout: float = 2.0) -> list["GoProHttp"]:
+def discover_usb_cameras(timeout: float = 2.0) -> list[GoProHttp]:
     """Find every USB-attached camera by probing each GoPro-shaped adapter subnet.
 
     Each camera creates its own 172.2X.1YZ.0/24 adapter with the camera at .51,
@@ -100,7 +100,7 @@ def discover_usb_cameras(timeout: float = 2.0) -> list["GoProHttp"]:
 class GoProFarm:
     """Drives several cameras at once, issuing each command in parallel."""
 
-    def __init__(self, cameras: list["GoProHttp"] | None = None):
+    def __init__(self, cameras: list[GoProHttp] | None = None):
         self.cameras: list[GoProHttp] = cameras or []
 
     def __len__(self) -> int:

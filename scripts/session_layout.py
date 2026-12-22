@@ -3,9 +3,9 @@
 Video filenames in manifests/calibration retain their original basenames. Resolve
 source files with raw_file; exported combined/synced filenames are session-relative.
 """
-from pathlib import Path
 import json
 import stat
+from pathlib import Path
 
 from session_lock import session_lock
 

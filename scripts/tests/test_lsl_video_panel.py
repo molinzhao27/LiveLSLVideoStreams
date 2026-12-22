@@ -6,7 +6,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from combine_videos import combine_session
 from lsl_video_panel import LslPanel, Signal, pc_timestamps
 from xdf_writer import XdfWriter

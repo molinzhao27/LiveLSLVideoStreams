@@ -3,9 +3,10 @@
 Each GoPro gets its own Raspberry Pi 5. The Pi records the camera's webcam
 stream on its own SD card and joins the recording Wi-Fi. The laptop only shows
 a preview, logs clock measurements, and collects the videos after the session.
-A Wi-Fi drop therefore pauses the preview but never the recording. Diagrams:
-[docs/data_flow.pptx](docs/data_flow.pptx). Shopping list:
-[docs/HARDWARE_SHOPPING_LIST.md](docs/HARDWARE_SHOPPING_LIST.md).
+A Wi-Fi drop therefore pauses the preview but never the recording. Visual overview:
+[overview.pptx](overview.pptx). Shopping list:
+[HARDWARE_SHOPPING_LIST.md](HARDWARE_SHOPPING_LIST.md). 3D-printable case and mount:
+[cad/README.md](../cad/README.md).
 
 ## What a node does
 

@@ -12,7 +12,7 @@ NETWORK_HELP = (
     "Open Neon Companion and check that the phone and laptop have addresses on "
     "the same local network. A switch alone usually does not assign IP addresses: "
     "without the external network, use static addresses or a local DHCP router. "
-    "See OFFLINE_NETWORK.md and run Check Neon Connection.bat."
+    "See docs/OFFLINE_NETWORK.md and run Check Neon Connection.bat."
 )
 
 

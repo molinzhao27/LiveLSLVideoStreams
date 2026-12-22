@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from neon_connection import connection_settings, connect_neon
 from check_neon_connection import check_connection
+from neon_connection import connect_neon, connection_settings
 from record_session import parse_args
 
 

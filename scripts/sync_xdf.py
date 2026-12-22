@@ -16,13 +16,11 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import numpy as np
 from session_layout import calibration_path, manifest_path, raw_file, session_root
 from session_lock import locked_session
-
-import numpy as np
-
 from video_sync import corrected_timestamps, read_frame_times
-from xdf_writer import XDF_MAGIC, NUMPY_DTYPES, _varlen
+from xdf_writer import NUMPY_DTYPES, XDF_MAGIC, _varlen
 
 
 def chunks(path):

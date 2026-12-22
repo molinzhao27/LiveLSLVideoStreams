@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.ts_helpers import demuxed_pts, make_ts
 from ts_frames import PACKET, PTS_WRAP, PtsUnwrapper, TsIndexer, index_files
+
+from tests.ts_helpers import demuxed_pts, make_ts
 
 
 class TsFramesTests(unittest.TestCase):

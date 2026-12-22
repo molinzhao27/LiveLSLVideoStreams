@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 import numpy as np
 import pyxdf
-
 from xdf_writer import XdfWriter
 
 

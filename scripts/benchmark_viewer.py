@@ -22,8 +22,8 @@ def benchmark(seconds=6, backend="Agg", streams=12, channels=8, snapshot=None):
     import matplotlib
     matplotlib.use(backend, force=True)
     import matplotlib.pyplot as plt
-    from matplotlib.backend_bases import FigureCanvasBase
     import record_session as app
+    from matplotlib.backend_bases import FigureCanvasBase
 
     intervals, work, blitted = [], [], []
     previous = pending = None

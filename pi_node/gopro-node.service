@@ -1,5 +1,5 @@
 # Runs the camera node at boot and restarts it if it stops.
-# Install (see PI_NODE_SETUP.md): copy to /etc/systemd/system/, edit User, paths and --name, then
+# Install (see docs/PI_NODE_SETUP.md): copy to /etc/systemd/system/, edit User, paths and --name, then
 #   sudo systemctl daemon-reload && sudo systemctl enable --now gopro-node
 [Unit]
 Description=GoPro camera node (records the USB GoPro on this Pi)

@@ -1,10 +1,10 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 from combine_videos import combine_session
 from session_layout import organize_session

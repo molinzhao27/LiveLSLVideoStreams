@@ -24,10 +24,16 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-
-from session_layout import PACKAGE_ROOT, manifest_path, raw_directory, raw_file, session_root, update_manifest
-from session_lock import locked_session
 from clock_fit import ClockMap, resolve_clock_times, rolling
+from session_layout import (
+    PACKAGE_ROOT,
+    manifest_path,
+    raw_directory,
+    raw_file,
+    session_root,
+    update_manifest,
+)
+from session_lock import locked_session
 from ts_frames import PTS_HZ, PTS_WRAP
 
 ENVELOPE_FRAMES = 151      # ~5 s at 30 fps for short segments
@@ -86,8 +92,7 @@ def read_node_frames(path):
     pts, arrival = [], []
     with Path(path).open(newline="", encoding="utf-8") as file:
         reader = csv.DictReader(file)
-        expected = 0
-        for row in reader:
+        for expected, row in enumerate(reader):
             try:
                 index, value, when = int(row["frame_index"]), int(row["pts_ticks"]), float(row["arrival_node_clock"])
             except (KeyError, TypeError, ValueError):
@@ -96,7 +101,6 @@ def read_node_frames(path):
                 raise ValueError(f"{path}: frame log indices must be consecutive")
             pts.append(value)
             arrival.append(when)
-            expected += 1
     return np.asarray(pts, dtype=np.int64), np.asarray(arrival, dtype=float)
 
 
@@ -461,7 +465,7 @@ def main(argv=None):
         parser.error("give a session folder or --latest")
     folder = latest_session() if args.latest else args.session
     print(f"Session: {folder}", flush=True)
-    results, failures = ingest_session(folder, args.from_dir, args.verify, not args.no_export)
+    _results, failures = ingest_session(folder, args.from_dir, args.verify, not args.no_export)
     return 1 if failures else 0
 
 

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from neon_sync import sync_neon
 from xdf_writer import XdfWriter
 

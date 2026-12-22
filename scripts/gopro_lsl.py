@@ -18,7 +18,7 @@ Two independent publishers, either or both:
 Webcam mode and SD-card recording are mutually exclusive: a camera in webcam
 mode streams instead of recording. Choose per session.
 
-Run this alongside stream_lsl_plot.py (or LabRecorder) and these streams land in
+Run this alongside record_session.py (or LabRecorder) and these streams land in
 the XDF automatically.
 
 Examples:
@@ -38,11 +38,9 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
-from session_layout import PACKAGE_ROOT
-
-from pylsl import StreamInfo, StreamOutlet, local_clock
-
 from gopro_control import GoProHttp, discover_usb_cameras
+from pylsl import StreamInfo, StreamOutlet, local_clock
+from session_layout import PACKAGE_ROOT
 
 RECORDING_DIR = PACKAGE_ROOT / "recordings"
 
@@ -78,7 +76,7 @@ def udp_probe(port: int, seconds: float = 3.0, bind_ip: str = "0.0.0.0") -> tupl
         while time.monotonic() < deadline:
             try:
                 data, _addr = sock.recvfrom(65535)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             packets += 1
             total_bytes += len(data)

@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import numpy as np
 import pyxdf
-
 from sync_xdf import chunks, export_synced_xdf
 from xdf_writer import XdfWriter
 

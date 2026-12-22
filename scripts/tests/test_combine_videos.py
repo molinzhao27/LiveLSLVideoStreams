@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
-
 from combine_videos import TimedClip, combine_session, grid_shape
 
 

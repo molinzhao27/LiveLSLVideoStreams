@@ -26,9 +26,10 @@ sequence automatically on start, after any camera restart, and every 15 minutes.
    remux without re-encoding, automatically calibrate from each node's LED
    timestamps, and export `sync_streams.xdf` and `combined.mp4`.
 5. To put the Neon phone's own full recording on the session clock afterwards,
-   drag its folder onto **Sync Neon Recording.bat** (see SESSION_README.md).
+   drag its folder onto **Sync Neon Recording.bat** (see [docs/SESSION_README.md](docs/SESSION_README.md)).
 
-Setup, GPIO LED wiring, and network: [PI_NODE_SETUP.md](PI_NODE_SETUP.md).
+Setup, GPIO LED wiring, and network: [docs/PI_NODE_SETUP.md](docs/PI_NODE_SETUP.md).
+Quick visual overview: [docs/overview.pptx](docs/overview.pptx).
 
 ### Desk / wired USB fallback (screen flash)
 
@@ -53,7 +54,8 @@ LiveLSLVideoStreams/
   neon_connection.json
   gopro_nodes.json               Raspberry Pi camera node addresses
   pi_node/                       Pi service file and requirements
-  docs/                          data_flow.pptx, hardware shopping list
+  cad/                           3D-printable Pi 5 + GoPro mount, STLs, and build script
+  docs/                          overview.pptx, setup guides, and hardware shopping list
   scripts/                       Python code and tests/
   recordings/
     YYYY-MM-DD_HH-MM-SS_..._session/
@@ -95,7 +97,7 @@ tools resolve these in the new locations.
 
 The devices can record on an isolated local network. With only a switch, set
 static addresses on the laptop and phone, or add a local router for DHCP.
-Follow [OFFLINE_NETWORK.md](OFFLINE_NETWORK.md). Save the phone's IP in
+Follow [docs/OFFLINE_NETWORK.md](docs/OFFLINE_NETWORK.md). Save the phone's IP in
 `neon_connection.json`; the normal recording launcher reads it automatically.
 Double-click **Check Neon Connection.bat** to test scene and gaze reception.
 
@@ -112,7 +114,7 @@ Double-click **Start Recording.bat** after installation. The Python dependencies
 are installed by pip; no scripts or application binaries from the parent folder
 are required. Device setup is still required: connect the GoPros, run Neon
 Companion, and either publish Cyton streams from OpenBCI GUI or use the direct
-BrainFlow option. See [SESSION_README.md](SESSION_README.md) for device setup,
+BrainFlow option. See [docs/SESSION_README.md](docs/SESSION_README.md) for device setup,
 recording controls, command-line options, synchronization limits, and recovery.
 
 ## Included code
@@ -135,7 +137,7 @@ stays next to the launchers.
 - `ingest_nodes.py`: collect node recordings, remux without re-encoding, put frames
   on the session clock, then export. `clock_fit.py`: robust clock-offset smoothing.
 - `neon_sync.py`: map the Neon Companion's own recording onto the session clock.
-- `view_xdf.py`, `stream_lsl_plot.py`, `event_button.py`: inspection and standalone utilities.
+- `benchmark_viewer.py`: synthetic live-viewer throughput benchmark.
 - `scripts/tests/`: automated checks for recording, calibration, video export, and XDF preservation.
 
 ## Check without devices

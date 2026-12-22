@@ -6,18 +6,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import math
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
+import cv2
+import numpy as np
 from session_layout import manifest_path, raw_file, session_root
 from session_lock import locked_session
 from video_sync import corrected_timestamps, read_frame_times
-
-import cv2
-import numpy as np
 
 
 def grid_shape(count):
@@ -81,7 +81,7 @@ def video_groups(root, manifest):
         groups.setdefault(slot, []).append(TimedClip(root, video, boundaries))
     for clips in groups.values():
         clips.sort(key=lambda c: c.start)
-        if any(a.end > b.start for a, b in zip(clips, clips[1:])):
+        if any(a.end > b.start for a, b in itertools.pairwise(clips)):
             raise ValueError(f"Overlapping recordings for {clips[0].video.get('camera_slot')}")
     return dict(sorted(groups.items(), key=lambda item: (
         not item[0].startswith("GoPro_"),
@@ -146,9 +146,9 @@ def combine_session(folder, fps=30, width=1920, height=1080, require_calibration
         suffix += 1
         output = root / f"combined_{suffix}.mp4"
     sidecar = output.with_suffix(".frames.csv")
-    with tempfile.TemporaryDirectory(dir=root, prefix=".combined_") as folder:
-        temporary_video = Path(folder) / output.name
-        temporary_csv = Path(folder) / sidecar.name
+    with tempfile.TemporaryDirectory(dir=root, prefix=".combined_") as temp_dir:
+        temporary_video = Path(temp_dir) / output.name
+        temporary_csv = Path(temp_dir) / sidecar.name
         writer = None
         progress_step = max(1, frame_count // 10)
         try:
@@ -215,7 +215,7 @@ def combine_session(folder, fps=30, width=1920, height=1080, require_calibration
                   "uncalibrated_videos": missing_calibration,
                   "lsl_panel": panel.report() if panel else None}
         manifest.setdefault("combined_videos", []).append(result)
-        temporary_manifest = Path(folder) / "session.json"
+        temporary_manifest = Path(temp_dir) / "session.json"
         temporary_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         # Stage all three files before publishing. The session lock protects
         # filename allocation and the manifest read/modify/write operation.

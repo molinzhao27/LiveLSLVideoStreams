@@ -1,19 +1,18 @@
 """Render recorded LSL signals on the combined video's PC LSL timeline.
 
-Display transformations never modify XDF samples. This recorder stores clock
-measurement collection times on the PC clock: convert those to the sender's
-clock before interpolating its measured offsets (unlike standard XDF import).
+Display transformations never modify XDF samples. New sessions store clock
+measurement collection times on the sender's clock (matching LabRecorder/pyxdf),
+and legacy sessions recorded on the PC clock are auto-detected transparently.
 """
 from __future__ import annotations
 
 import json
 
+import cv2
+import numpy as np
 from clock_fit import ClockMap, resolve_clock_times
 from session_layout import calibration_path, raw_file, session_root
 from video_sync import anchor_clock_times, apply_calibration_model, read_frame_times
-
-import cv2
-import numpy as np
 
 
 def first(info, key, default=""):

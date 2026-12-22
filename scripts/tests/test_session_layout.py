@@ -5,11 +5,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-
-from session_layout import (PACKAGE_ROOT, calibration_path, manifest_path,
-                            organize_session, raw_file)
 from neon_connection import DEFAULT_CONFIG
 from record_session import parse_args
+from session_layout import (
+    PACKAGE_ROOT,
+    calibration_path,
+    manifest_path,
+    organize_session,
+    raw_file,
+)
 
 
 class SessionLayoutTests(unittest.TestCase):
@@ -77,10 +81,11 @@ class SessionLayoutTests(unittest.TestCase):
         self.assertEqual(DEFAULT_CONFIG, PACKAGE_ROOT/"neon_connection.json")
 
     def test_organized_source_clock_and_lsl_panel_match_legacy(self):
-        from tests.test_lsl_video_panel import LslPanelTests
+        from combine_videos import combine_session
         from lsl_video_panel import LslPanel
         from video_sync import corrected_timestamps
-        from combine_videos import combine_session
+
+        from tests.test_lsl_video_panel import LslPanelTests
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             manifest = LslPanelTests().fixture(root)

@@ -15,11 +15,10 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
+from clock_fit import ClockMap
 from session_layout import calibration_path, manifest_path, raw_file, session_root
 from session_lock import locked_session
-from clock_fit import ClockMap
-
-import numpy as np
 
 
 def read_frame_times(path, expected_count=None):

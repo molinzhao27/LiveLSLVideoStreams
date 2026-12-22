@@ -6,7 +6,7 @@ its arrival time on this Pi's clock go to frames.csv and to an LSL stream. The
 same packets are forwarded to the laptop for its live preview, so Wi-Fi
 problems only affect the preview, never the saved recording.
 
-Run on the Pi (see PI_NODE_SETUP.md):
+Run on the Pi (see docs/PI_NODE_SETUP.md):
     python3 scripts/gopro_node.py --name cam1
 Try it without a camera by replaying any saved MPEG-TS file:
     python3 scripts/gopro_node.py --name sim1 --simulate stream.ts
@@ -267,7 +267,7 @@ class GoProUsbSource:
             cameras = [c for c in cameras if str(c.info.get("serial_number", "")).endswith(self.serial)]
         if not cameras:
             raise RuntimeError("No USB GoPro answered: check the cable, its power supply, and that it is on")
-        self.camera = sorted(cameras, key=lambda c: str(c.info.get("serial_number", "")))[0]
+        self.camera = min(cameras, key=lambda c: str(c.info.get("serial_number", "")))
 
     def start(self):
         self.webcam = self.camera.webcam_start_auto(port=self.port, resolution=self.resolution, fov=self.fov)
@@ -677,7 +677,7 @@ class Node:
         while not run.halt.is_set():
             try:
                 size = run.sock.recv_into(buffer)
-            except socket.timeout:
+            except TimeoutError:
                 now = local_clock()
                 if now - run.last_data > self.stall_timeout and now >= next_restart:
                     run.recording.event("stall", f"no video for {now - run.last_data:.0f} s; restarting webcam")
@@ -901,7 +901,7 @@ class ClockEchoServer:
         while not self._stop.is_set():
             try:
                 data, addr = self.sock.recvfrom(64)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break

@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
-
 from ingest_nodes import ingest_session
-from tests.ts_helpers import free_port, make_ts
 from ts_frames import index_files
 from xdf_writer import XdfWriter
+
+from tests.ts_helpers import free_port, make_ts
 
 OFFSET, DRIFT, LATENCY = 1000., 50e-6, .2
 
@@ -118,7 +118,7 @@ class IngestNodesTests(unittest.TestCase):
 
     def test_reordered_frames_use_lsl_offsets_and_keep_camera_spacing(self):
         clip = make_ts(self.root / "b.ts", frames=60, bframes=True)
-        frames, ideal = node_recording(self.root / "sd" / "session_n1", [clip])
+        _frames, ideal = node_recording(self.root / "sd" / "session_n1", [clip])
         root = session(self.root / "session", "session_n1", "lsl", (ideal[0], ideal[-1]))
         results, failures = ingest_session(root, from_dir=self.root / "sd", export=False, verify=True)
         self.assertEqual(failures, [])
@@ -160,7 +160,7 @@ class IngestNodesTests(unittest.TestCase):
 
     def test_standard_sender_clock_lsl_offsets_and_spikes_map_cleanly(self):
         clip = make_ts(self.root / "c.ts", frames=60)
-        frames, ideal = node_recording(self.root / "sd" / "session_n1", [clip])
+        _frames, ideal = node_recording(self.root / "sd" / "session_n1", [clip])
         root = self.root / "std_session"
         raw = root / "raw"
         raw.mkdir(parents=True)
@@ -367,7 +367,7 @@ class NodeModeSessionTests(unittest.TestCase):
 
     def test_recording_left_by_an_earlier_session_is_stopped_and_kept(self):
         self.node.start("earlier", "GoPro_1")
-        code, path, manifest = self.record()
+        code, _path, manifest = self.record()
         self.assertEqual(code, 0)
         entry = manifest["gopro_nodes"][0]
         self.assertEqual(entry["stopped_previous_recording"]["session"], "earlier")
@@ -377,7 +377,7 @@ class NodeModeSessionTests(unittest.TestCase):
     def test_lost_stop_request_is_completed_by_ingest(self):
         import record_session
         with patch.object(record_session.NodeClient, "stop", side_effect=ConnectionError("Wi-Fi down")):
-            code, path, manifest = self.record()
+            code, path, _manifest = self.record()
         self.assertEqual(code, 1)  # reported: the node may still be recording
         self.assertIsNotNone(self.node.run)
         results, failures = ingest_session(path, export=False)

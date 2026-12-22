@@ -8,7 +8,6 @@ import struct
 from pathlib import Path
 
 import requests
-
 from session_layout import PACKAGE_ROOT
 
 DEFAULT_NODES_CONFIG = PACKAGE_ROOT / "gopro_nodes.json"

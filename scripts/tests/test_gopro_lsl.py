@@ -1,12 +1,11 @@
-import threading
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import numpy as np
-
 import gopro_lsl
+import numpy as np
 
 
 class StandaloneGoProTests(unittest.TestCase):

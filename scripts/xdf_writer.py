@@ -113,7 +113,7 @@ class XdfWriter:
             self._f.close()
             raise
 
-    def __enter__(self) -> "XdfWriter":
+    def __enter__(self) -> XdfWriter:
         return self
 
     def __exit__(self, *exc) -> None:

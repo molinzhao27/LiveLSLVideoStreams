@@ -2,7 +2,7 @@
 
 Run: python scripts/record_session.py --view
 Demo: python scripts/record_session.py --simulate --view --duration 15
-See SESSION_README.md for setup, output files and timestamp semantics.
+See docs/SESSION_README.md for setup, output files and timestamp semantics.
 """
 from __future__ import annotations
 
@@ -25,16 +25,20 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
-from session_layout import PACKAGE_ROOT, calibration_path
-from session_lock import session_lock
-
 import numpy as np
+from neon_connection import DEFAULT_CONFIG, connect_neon, connection_settings
+from node_client import (
+    DEFAULT_NODES_CONFIG,
+    NodeClient,
+    NodeConflict,
+    load_nodes,
+    measure_offset,
+)
 from pylsl import StreamInfo, StreamInlet, StreamOutlet, local_clock, resolve_streams
 from pylsl.util import TimeoutError as LslTimeoutError
-
+from session_layout import PACKAGE_ROOT, calibration_path
+from session_lock import session_lock
 from xdf_writer import XdfWriter
-from neon_connection import DEFAULT_CONFIG, connect_neon, connection_settings
-from node_client import DEFAULT_NODES_CONFIG, NodeClient, NodeConflict, load_nodes, measure_offset
 
 
 def safe_name(value):
